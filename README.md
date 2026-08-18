@@ -1,69 +1,74 @@
 # Course Sources
 
-Read-only dashboard for the boat's three known course/route sources --
-**Orca** (N2K src 15), **Axiom** (N2K src 3 / `signalk-axiom-nav-bridge`),
-**AvNav** (WS client, `avnav-*`) -- shown side by side with a mobile picker
-to choose which one the autopilot should steer from.
+Owns "which of the boat's three known course/route sources -- **Orca**
+(N2K src 15), **Axiom** (N2K src 3 / `signalk-axiom-nav-bridge`), **AvNav**
+(WS client, `avnav-*`) -- is currently steering", shows all three side by
+side on a mobile dashboard, and republishes the chosen one into
+`navigation.course.previousPoint`/`nextPoint` (the standard Course API
+paths). `signalk-st4000-control` was reduced to just consuming those paths
+(plus `course-provider`'s `calcValues` computed from them) for its XTE/NMEA
+output -- it no longer knows Orca/Axiom/AvNav exist.
 
-## Why this plugin does not write `navigation.course.*` itself
+## Why this plugin is the only writer of `navigation.course.*`
 
-`signalk-st4000-control` already is the single writer of
-`navigation.course.previousPoint`/`nextPoint` (backed by a
-`priorityOverrides` entry in `priorities.json`), already persists the chosen
-`routeSource` to disk (`control-state.json`, survives restarts), and already
-guarantees the two safety properties this was built for:
+Two independently-arbitrating plugins both writing the same
+`navigation.course.*` paths -- Orca vs. Axiom vs. AvNav, no arbitration --
+was the actual mechanism behind the boat's "autopilot amok" course-indicator
+swing this plugin's investigation started from. So there is exactly one
+writer, one persisted selection (`control-state.json` under this plugin's
+data dir, survives Signal K restarts), and `priorities.json`'s
+`priorityOverrides` for `navigation.course.previousPoint`/`nextPoint` points
+here.
 
-- if the selected source has no fresh course data, it does **not** fall
-  back to a different source -- route mode just goes quiet (`no_source`)
-- if the selected source's data goes stale or disappears, same thing:
-  it stays selected, it does not auto-switch
+## Selection safety
 
-Reimplementing that in a second plugin would mean two independently
-persisted "current route source" states that can disagree -- precisely the
-multi-writer situation (Orca vs. Axiom vs. AvNav all writing
-`navigation.course*` paths with no arbitration) that caused the boat's
-"autopilot amok" course-indicator swing this plugin's investigation started
-from.
+Guaranteed by `getSourceData()`/`publishSelectedRoute()`:
 
-So this plugin only *reads* (mirroring st4000-control's own
-`ROUTE_SOURCES` match patterns so the two never disagree about what "Orca"
-counts as), and for the actual switch, its webapp calls
-`signalk-st4000-control`'s own `/plugins/signalk-st4000-control/state`
-endpoint directly from the browser -- same origin, same login session, same
-already-vetted safe behavior. There is exactly one writer, one persisted
-selection, in the whole system.
+- if the selected source has no fresh course data right now, the published
+  route is voided (once, not repeated) -- it does **not** fall back to a
+  different source
+- if the selected source's data goes stale or disappears while selected,
+  same thing -- it stays selected, nothing switches automatically
+- the void-once logic defaults to "assume there might be a stale route from
+  before a restart" on the very first publish after `plugin.start()`, so a
+  Signal K restart landing exactly while the selected source is down still
+  clears any leftover coordinates instead of silently doing nothing because
+  this process instance doesn't remember publishing them
 
-If `signalk-st4000-control` is ever replaced, point `CONTROL_ENDPOINT` in
-`public/app.js` at whatever replaces it (keeping the same
-`{mode, routeSource}` POST contract), or extend this plugin to become the
-writer itself -- in which case `signalk-st4000-control`'s own
-`publishCourseRoute()` needs to be disabled first, and the
-`priorityOverrides` entry repointed, to keep it a single writer.
+Selecting a different source, or "no route", is always a deliberate action
+via this plugin's webapp (`POST /plugins/signalk-course-sources/select`,
+requires Signal K login) -- nothing here ever changes the selection by
+itself.
+
+## `previousPoint` when a source only supplies a destination
+
+AvNav in particular sometimes only supplies `nextPoint`, no distinct
+track-start. Rather than treat the whole route as unavailable,
+`getLatchedPreviousPosition()` latches "own position the first time this
+exact `nextPoint` was seen" as the start (re-latching whenever the
+destination itself changes), published with `type: "VesselPosition"` rather
+than `"Location"` to mark it as invented. Latched per source id so the
+three sources' latches don't clobber each other on the dashboard.
 
 ## Signal K paths published
 
-- `navigation.courseSources.active` -- mirrors `signalk-st4000-control`'s
-  currently selected route source (`orca`/`axiom`/`avnav`/`none`)
-- `navigation.courseSources.mode` -- mirrors its control mode
-  (`route`/`magnetic`/`gps`); route-source selection only drives the
-  autopilot while this is `route`
-- `navigation.courseSources.<orca|axiom|avnav>.available` -- fresh within
-  `maxAgeSeconds`
-- `navigation.courseSources.<...>.ageSeconds` -- age of the most recent
-  data from that source, published even when `available` is false, so a
-  source that's gone quiet still shows "last seen 3 days ago" instead of
-  going blank
-- `navigation.courseSources.<...>.routeName` / `.previousPoint` /
-  `.nextPoint` / `.distance` (m) / `.bearingTrue` (rad) /
+- `navigation.course.previousPoint` / `navigation.course.nextPoint` --
+  the selected source's route, or `null` while unavailable/`"none"`
+- `navigation.courseSources.active` -- the persisted selection
+  (`orca`/`axiom`/`avnav`/`none`)
+- `navigation.courseSources.mode` -- mirrors `signalk-st4000-control`'s
+  control mode (`route`/`magnetic`/`gps`), informational only; the selected
+  course source only drives the autopilot while this is `route`
+- `navigation.courseSources.<orca|axiom|avnav>.available` /
+  `.ageSeconds` (published even when stale, so a quiet source shows
+  "last seen 3 days ago" instead of going blank) / `.routeName` /
+  `.previousPoint` / `.nextPoint` / `.distance` (m) / `.bearingTrue` (rad) /
   `.bearingMagnetic` (rad) / `.crossTrackError` (m)
 
-All of the above are plain vessel-data paths -- readable via
-`/signalk/v1/api/vessels/self/navigation/courseSources` without login
-(`allow_readonly`), same as heading/position. Only the actual source switch
-(`POST /plugins/signalk-st4000-control/state`) requires being logged in to
-Signal K, which the webapp detects (401/403) and falls back to a read-only
-view with the confirm buttons disabled -- mirroring
-`signalk-st4000-control`'s own webapp behavior exactly.
+All of the above except the actual `POST /select` are plain vessel-data
+paths -- readable via
+`/signalk/v1/api/vessels/self/navigation/courseSources` (and
+`.../navigation/course`) without login, same as heading/position.
 
 ## Webapp
 

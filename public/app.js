@@ -2,15 +2,14 @@
 
 // Reads are always live and never require login (plain vessel-data REST
 // API, same as signalk-st4000-control's heading readouts). Only the actual
-// switch needs login, because it is a POST to signalk-st4000-control's own
-// /state endpoint -- this webapp deliberately does not maintain its own
-// selection or persistence; st4000-control already owns both (restart-safe
-// control-state.json) and already refuses to auto-switch on missing/stale
-// data. This app only ever proposes one explicit, human-confirmed change
-// at a time.
+// switch needs login, because it is a POST to this plugin's own /select
+// endpoint, which persists the choice (control-state.json, survives
+// restarts) and never auto-switches on missing/stale data -- see index.js.
+// This app only ever proposes one explicit, human-confirmed change at a
+// time.
 
 const SOURCES_ENDPOINT = '/signalk/v1/api/vessels/self/navigation/courseSources'
-const CONTROL_ENDPOINT = '/plugins/signalk-st4000-control/state'
+const CONTROL_ENDPOINT = '/plugins/signalk-course-sources/select'
 const POLL_MS = 1500
 const THEME_KEY = 'course-sources-theme'
 
@@ -272,7 +271,7 @@ async function confirmSelect () {
     const response = await fetch(CONTROL_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'route', routeSource: id })
+      body: JSON.stringify({ source: id })
     })
     state.authRequired = response.status === 401 || response.status === 403
     if (response.ok) {

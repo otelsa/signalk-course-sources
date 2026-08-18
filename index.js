@@ -1,33 +1,33 @@
 'use strict'
 
-// Read-only monitor for the boat's three known course/route sources
-// (Orca / Axiom / AvNav). It never writes navigation.course.*,
-// navigation.courseGreatCircle.*, navigation.courseRhumbline.* or anything
-// NMEA-out -- signalk-st4000-control already owns that (with a
-// priorityOverrides entry in priorities.json to prove it), and having two
-// plugins independently arbitrate + publish the "current route" is exactly
-// the multi-writer mess this plugin exists to make visible and avoid
-// repeating. This plugin only *reads* the same three sources st4000-control
-// reads (mirroring its ROUTE_SOURCES match patterns so the two never
-// disagree about what "Orca" or "Axiom" means), publishes them side by side
-// under navigation.courseSources.*, and -- for the actual switch -- the
-// webapp calls st4000-control's own already-persisted, already-safe
-// /plugins/signalk-st4000-control/state endpoint directly from the browser
-// (same origin, same login session). That keeps exactly one writer and one
-// persisted selection in the whole system.
+const fs = require('fs')
+const path = require('path')
+
+// Owns "which of the known course/route sources (Orca / Axiom / AvNav) is
+// currently steering the boat". This is the ONLY plugin that writes
+// navigation.course.previousPoint/nextPoint (see priorities.json's
+// priorityOverrides for those two paths -- they point here). It used to
+// delegate the actual switch to signalk-st4000-control's own endpoint while
+// that plugin did the source arbitration internally; that's been moved
+// here so there is exactly one writer and one persisted selection state in
+// the whole system, and signalk-st4000-control was reduced to just
+// consuming navigation.course.* (+ the official course-provider's
+// calcValues computed from it) instead of also picking a source itself.
 //
-// Selection safety (both guaranteed by st4000-control's own getRouteData(),
-// not by anything in this plugin): if the selected source has no fresh
-// course data, or the selected source's data goes stale/disappears,
-// st4000-control does NOT fall back to a different source on its own --
-// route mode just goes quiet (no_source) until a human picks something
-// else. This plugin must not add any logic that could second-guess that.
+// Selection safety, guaranteed by this plugin's own logic (see
+// publishSelectedRoute/getSourceData): if the selected source has no fresh
+// course data, or the selected source's data goes stale/disappears, this
+// plugin does NOT fall back to a different source on its own -- the
+// published route just goes null (voided once, not repeated) until a human
+// picks something else via the webapp or PUT /select. The selection itself
+// is persisted to control-state.json under this plugin's data dir, so it
+// survives a Signal K restart.
 
 module.exports = function (app) {
   const plugin = {
     id: 'signalk-course-sources',
     name: 'Course Sources',
-    description: "Read-only dashboard for Orca/Axiom/AvNav route data side by side, with a mobile picker that hands the actual switch to signalk-st4000-control's own persisted state."
+    description: 'Owns and republishes the boat\'s active route (Orca/Axiom/AvNav) into navigation.course.*, with a mobile dashboard to view all three side by side and pick which one is active. Never auto-switches on missing/stale data.'
   }
 
   const EARTH_RADIUS_M = 6371008.8
@@ -104,11 +104,43 @@ module.exports = function (app) {
 
   let timer = null
   let compiledMatch = null
+  let controlState = { selected: 'orca', updatedAt: 0 }
+  let courseRoutePublished = false
+
+  plugin.registerWithRouter = function (router) {
+    router.get('/select', (req, res) => {
+      res.json(currentSelectionReport())
+    })
+
+    router.post('/select', (req, res) => {
+      const body = req.body || {}
+      if (!['orca', 'axiom', 'avnav', 'none'].includes(body.source)) {
+        res.status(400).json({ error: 'source must be one of orca, axiom, avnav, none' })
+        return
+      }
+      saveControlState({ selected: body.source, updatedAt: Date.now() })
+      res.json(currentSelectionReport())
+    })
+  }
+
+  function currentSelectionReport () {
+    return { selected: controlState.selected, updatedAt: controlState.updatedAt }
+  }
 
   plugin.start = function (options) {
     plugin.stop()
     const opts = normalizeOptions(options)
     compiledMatch = opts.match
+    controlState = loadControlState()
+    // Fails safe across restarts: we don't actually know whether
+    // navigation.course.previousPoint/nextPoint in the running server still
+    // holds a route this same plugin published before a restart (config
+    // save, server restart, ...). Defaulting this to true means the very
+    // first publish() this run always re-evaluates and, if the selected
+    // source has no fresh data right now, actually emits the void instead
+    // of silently doing nothing because "as far as this process instance
+    // remembers, there was nothing to clear".
+    courseRoutePublished = true
     timer = setInterval(() => publish(opts), opts.updateIntervalMs)
     publish(opts)
     app.setPluginStatus('Watching Orca / Axiom / AvNav route sources')
@@ -120,6 +152,78 @@ module.exports = function (app) {
       timer = null
     }
     app.setPluginStatus('Stopped')
+  }
+
+  function controlStateFilePath () {
+    if (typeof app.getDataDirPath !== 'function') {
+      return null
+    }
+    return path.join(app.getDataDirPath(), 'control-state.json')
+  }
+
+  // One-time cutover: if signalk-course-sources has never run before (no
+  // control-state.json of its own yet), seed the initial selection from
+  // signalk-st4000-control's existing routeSource so the AP feed doesn't
+  // silently change what it's steering from the moment this plugin starts
+  // owning navigation.course.*. Only used once; after that this plugin's
+  // own file is authoritative and st4000-control's routeSource (if still
+  // present from before its own reduction) is ignored.
+  function migrateFromSt4000Control () {
+    const ownDir = typeof app.getDataDirPath === 'function' ? app.getDataDirPath() : null
+    if (!ownDir) {
+      return sanitizeState({})
+    }
+    try {
+      const legacyPath = path.join(path.dirname(ownDir), 'signalk-st4000-control', 'control-state.json')
+      const raw = JSON.parse(fs.readFileSync(legacyPath, 'utf8'))
+      if (raw && typeof raw.routeSource === 'string') {
+        return sanitizeState({ selected: raw.routeSource, updatedAt: Date.now() })
+      }
+    } catch (err) {
+      // No legacy file (fresh install), or unreadable -- fall through to default.
+    }
+    return sanitizeState({})
+  }
+
+  function loadControlState () {
+    const filePath = controlStateFilePath()
+    if (filePath) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+        return sanitizeState(raw)
+      } catch (err) {
+        // No own state file yet -- fall through to one-time migration below.
+      }
+    }
+    const initial = migrateFromSt4000Control()
+    saveControlStateToDisk(initial)
+    return initial
+  }
+
+  function sanitizeState (input) {
+    const selected = input && ['orca', 'axiom', 'avnav', 'none'].includes(input.selected)
+      ? input.selected
+      : 'orca'
+    const updatedAt = Number(input && input.updatedAt)
+    return { selected, updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now() }
+  }
+
+  function saveControlStateToDisk (state) {
+    const filePath = controlStateFilePath()
+    if (!filePath) {
+      return
+    }
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true })
+      fs.writeFileSync(filePath, JSON.stringify(state))
+    } catch (err) {
+      app.error(`Failed to persist course-sources selection: ${err.message}`)
+    }
+  }
+
+  function saveControlState (next) {
+    controlState = next
+    saveControlStateToDisk(next)
   }
 
   function normalizeOptions (options) {
@@ -154,33 +258,34 @@ module.exports = function (app) {
   function publish (opts) {
     const position = getFreshPosition(app.getSelfPath('navigation.position'), opts.maxAgeSeconds)
     const variation = getFreshNumber(app.getSelfPath('navigation.magneticVariation'), opts.maxAgeSeconds)
-    const activeSourceNode = app.getSelfPath('navigation.autopilot.st4000Control.route.source')
-    const activeModeNode = app.getSelfPath('navigation.autopilot.st4000Control.xte.mode')
+    const modeNode = app.getSelfPath('navigation.autopilot.st4000Control.xte.mode')
+
+    const sourceData = {}
+    for (const id of SOURCE_ORDER) {
+      sourceData[id] = getSourceData(id, opts, position, variation)
+    }
 
     const values = [
-      {
-        path: 'navigation.courseSources.active',
-        value: (activeSourceNode && typeof activeSourceNode.value === 'string') ? activeSourceNode.value : null
-      },
+      { path: 'navigation.courseSources.active', value: controlState.selected },
       {
         path: 'navigation.courseSources.mode',
-        value: (activeModeNode && typeof activeModeNode.value === 'string') ? activeModeNode.value : null
+        value: (modeNode && typeof modeNode.value === 'string') ? modeNode.value : null
       }
     ]
     const meta = [
       {
         path: 'navigation.courseSources.active',
-        value: { description: 'Which of the known route sources signalk-st4000-control is currently steering from (mirrors navigation.autopilot.st4000Control.route.source). Never switches itself -- only a human pick (via this plugin\'s webapp or st4000-control\'s own) changes it.' }
+        value: { description: 'Which of the known route sources is currently selected as the one republished to navigation.course.*. Persisted across restarts. Never switches itself -- only a human pick (via this plugin\'s webapp, or PUT .../select) changes it.' }
       },
       {
         path: 'navigation.courseSources.mode',
-        value: { description: 'signalk-st4000-control\'s current control mode (route/magnetic/gps). Route-source selection only drives the autopilot while this is "route".' }
+        value: { description: 'signalk-st4000-control\'s current control mode (route/magnetic/gps). The selected course source only drives the autopilot while this is "route".' }
       }
     ]
 
     let availableCount = 0
     for (const id of SOURCE_ORDER) {
-      const data = getSourceData(id, opts, position, variation)
+      const data = sourceData[id]
       if (data && data.available) availableCount += 1
       pushSourceValues(id, data, values, meta)
     }
@@ -195,8 +300,66 @@ module.exports = function (app) {
       ]
     })
 
-    const activeLabel = activeSourceNode && activeSourceNode.value ? activeSourceNode.value : 'none'
-    app.setPluginStatus(`${availableCount}/${SOURCE_ORDER.length} sources live; active: ${activeLabel}`)
+    publishSelectedRoute(sourceData[controlState.selected])
+
+    app.setPluginStatus(`${availableCount}/${SOURCE_ORDER.length} sources live; selected: ${controlState.selected}`)
+  }
+
+  // The single writer of navigation.course.previousPoint/nextPoint (see
+  // priorities.json). Only ever uses a source's FRESH (available===true)
+  // reading -- getSourceData()'s stale/last-known fallback exists purely
+  // for the dashboard's display, never for what actually steers the boat.
+  // On "none", or when the selected source has no fresh data, the route is
+  // voided once (not selection -- just the published route) so downstream
+  // consumers (st4000-control, Freeboard-SK, ...) don't keep steering
+  // toward a stale point; it is not republished on every tick, so it
+  // doesn't block anything else from taking over these paths later.
+  function publishSelectedRoute (data) {
+    if (controlState.selected === 'none' || !data || !data.available || !data.previousPosition || !data.nextPosition) {
+      clearCourseRouteOnce()
+      return
+    }
+
+    courseRoutePublished = true
+    app.handleMessage(plugin.id, {
+      updates: [
+        {
+          timestamp: new Date().toISOString(),
+          values: [
+            {
+              path: 'navigation.course.previousPoint',
+              value: {
+                position: data.previousPosition,
+                type: data.previousPositionIsVesselStart ? 'VesselPosition' : 'Location',
+                name: data.previousPointName
+              }
+            },
+            {
+              path: 'navigation.course.nextPoint',
+              value: { position: data.nextPosition, type: 'Location', name: data.nextPointName }
+            }
+          ]
+        }
+      ]
+    })
+  }
+
+  function clearCourseRouteOnce () {
+    if (!courseRoutePublished) {
+      return
+    }
+    courseRoutePublished = false
+    app.handleMessage(plugin.id, {
+      updates: [
+        {
+          timestamp: new Date().toISOString(),
+          values: [
+            { path: 'navigation.course.previousPoint', value: null },
+            { path: 'navigation.course.nextPoint', value: null }
+          ]
+        }
+      ]
+    })
   }
 
   function pushSourceValues (id, data, values, meta) {
@@ -293,10 +456,22 @@ module.exports = function (app) {
     const crossTrackError = chosen.xteNode && isFiniteNumber(chosen.xteNode.value) ? chosen.xteNode.value : undefined
 
     const previousPosNode = selectedNode(app.getSelfPath(`${coursePath}.previousPoint.position`), match)
-    const previousPosition = valueOf(previousPosNode) &&
+    let previousPosition = valueOf(previousPosNode) &&
       isFiniteNumber(previousPosNode.value.latitude) && isFiniteNumber(previousPosNode.value.longitude)
       ? { latitude: previousPosNode.value.latitude, longitude: previousPosNode.value.longitude }
       : undefined
+    let previousPositionIsVesselStart = false
+    // Some sources (AvNav in particular) only ever supply a nextPoint, no
+    // distinct previousPoint/track-start. Rather than treat the whole route
+    // as unavailable, latch "own position the first time we saw this exact
+    // nextPoint" as the start -- same behavior signalk-st4000-control used
+    // to have internally. Latched per source id so the three sources'
+    // latches (all shown side by side on the dashboard) don't clobber each
+    // other, and re-latches whenever the destination itself changes.
+    if (!previousPosition && position && nextPosition) {
+      previousPosition = getLatchedPreviousPosition(id, coursePath, position, nextPosition)
+      previousPositionIsVesselStart = true
+    }
 
     const distanceNode = selectedNode(app.getSelfPath(`${coursePath}.nextPoint.distance`), match)
     const distance = firstFinite(
@@ -346,12 +521,27 @@ module.exports = function (app) {
       nextPointName: (valueOf(nextNameNode) && nextNameNode.value) || (nextPosition ? 'WP1' : undefined),
       previousPointName: (valueOf(previousNameNode) && previousNameNode.value) || (previousPosition ? 'WP0' : undefined),
       previousPosition,
+      previousPositionIsVesselStart,
       nextPosition,
       distance,
       bearingTrue,
       bearingMagnetic,
       crossTrackError: isFiniteNumber(crossTrackError) ? crossTrackError : calculatedXte
     }
+  }
+
+  const routeStartLatches = {}
+
+  function getLatchedPreviousPosition (id, coursePath, position, nextPosition) {
+    if (!position || !nextPosition) {
+      return undefined
+    }
+    const latch = routeStartLatches[id]
+    if (!latch || latch.coursePath !== coursePath || !samePosition(latch.nextPosition, nextPosition)) {
+      routeStartLatches[id] = { coursePath, nextPosition, previousPosition: position }
+      return position
+    }
+    return latch.previousPosition
   }
 
   function calculateCrossTrackErrorFrom (previous, next, position) {
