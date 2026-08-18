@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#0b1f2a">
+    <title>Course Sources</title>
+    <link rel="stylesheet" href="./styles.css?v=1">
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div class="topbar-titles">
+          <h1>Kursquellen</h1>
+          <div class="status-strip" id="connectionState">
+            <span class="status-pill" id="skStatus">SignalK …</span>
+            <span class="status-pill" id="modeStatus">Modus …</span>
+          </div>
+        </div>
+        <button class="theme-button" id="themeToggle" type="button">Tag</button>
+      </header>
+
+      <div class="auth-banner hidden" id="authBanner" role="alert">
+        Nicht angemeldet – Auswahl gesperrt, Anzeige bleibt live.
+      </div>
+
+      <section class="active-banner" id="activeBanner">
+        <div class="active-label">Aktive Quelle</div>
+        <div class="active-value" id="activeSourceValue">–</div>
+        <div class="active-sub" id="activeSourceSub">wird geladen …</div>
+      </section>
+
+      <section class="cards" id="cards">
+        <!-- source cards injected by app.js -->
+      </section>
+
+      <footer class="safety-note">
+        Keine automatische Umschaltung: fehlen Daten oder fällt die aktive Quelle aus,
+        bleibt sie ausgewählt, bis hier bewusst gewechselt wird.
+      </footer>
+    </main>
+
+    <div class="confirm-sheet hidden" id="confirmSheet">
+      <div class="confirm-card">
+        <div class="confirm-title">Als Kursquelle wählen?</div>
+        <div class="confirm-name" id="confirmName">–</div>
+        <div class="confirm-detail" id="confirmDetail">–</div>
+        <div class="confirm-actions">
+          <button class="confirm-cancel" id="confirmCancel" type="button">Abbrechen</button>
+          <button class="confirm-ok" id="confirmOk" type="button">Bestätigen</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="./app.js?v=1"></script>
+  </body>
+</html>

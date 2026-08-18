@@ -1,0 +1,27 @@
+{
+  "name": "signalk-course-sources",
+  "version": "0.1.0",
+  "description": "Read-only dashboard for the boat's known course/route sources (Orca, Axiom, AvNav), with a mobile picker that hands the actual switch to signalk-st4000-control's own persisted, non-auto-switching state.",
+  "main": "index.js",
+  "signalk-plugin-enabled-by-default": false,
+  "keywords": [
+    "signalk-node-server-plugin",
+    "signalk-webapp",
+    "signalk",
+    "autopilot",
+    "course",
+    "navigation"
+  ],
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=18"
+  },
+  "signalk": {
+    "appIcon": "./icon.svg",
+    "displayName": "Course Sources"
+  },
+  "files": [
+    "index.js",
+    "public"
+  ]
+}

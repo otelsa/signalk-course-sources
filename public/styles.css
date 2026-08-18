@@ -1,0 +1,327 @@
+/* Tuned for a Samsung S24 in portrait held at the helm: ~384-412 CSS px
+   wide viewport, one-handed thumb reach, readable in bright daylight and
+   at night. Single column, no hover-only affordances, min. 48px touch
+   targets, safe-area padding for the punch-hole/gesture bar. */
+
+:root {
+  --bg: #0b1f2a;
+  --bg-elevated: #102b3a;
+  --card: #123244;
+  --card-border: #1d4457;
+  --text: #eaf4fa;
+  --text-dim: #9db9c6;
+  --accent: #43c6ff;
+  --ok: #35d07f;
+  --warn: #ffb648;
+  --bad: #6b7d87;
+  --danger: #ff6b6b;
+  --active-glow: rgba(67, 198, 255, 0.18);
+}
+
+[data-theme="day"] {
+  --bg: #eef4f8;
+  --bg-elevated: #ffffff;
+  --card: #ffffff;
+  --card-border: #c7d7e0;
+  --text: #0b1f2a;
+  --text-dim: #4c6572;
+  --accent: #0b7bb8;
+  --ok: #1a9a56;
+  --warn: #b5720a;
+  --bad: #8b9aa2;
+  --danger: #c93f3f;
+  --active-glow: rgba(11, 123, 184, 0.10);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  min-height: 100dvh;
+}
+
+.app-shell {
+  max-width: 480px;
+  margin: 0 auto;
+  padding: max(12px, env(safe-area-inset-top)) 14px calc(24px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.topbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.topbar-titles h1 {
+  margin: 0 0 6px;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.status-strip {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.status-pill {
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-dim);
+  border: 1px solid var(--card-border);
+}
+
+.status-pill.ok { color: var(--ok); border-color: var(--ok); }
+.status-pill.warn { color: var(--warn); border-color: var(--warn); }
+.status-pill.bad { color: var(--danger); border-color: var(--danger); }
+
+.theme-button {
+  min-width: 56px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--card-border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.auth-banner {
+  background: rgba(255, 107, 107, 0.12);
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.hidden { display: none !important; }
+
+.active-banner {
+  background: linear-gradient(180deg, var(--active-glow), transparent);
+  border: 1px solid var(--card-border);
+  border-radius: 16px;
+  padding: 14px 16px;
+  text-align: center;
+}
+
+.active-label {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+}
+
+.active-value {
+  font-size: 34px;
+  font-weight: 800;
+  line-height: 1.15;
+  margin: 2px 0 2px;
+  color: var(--accent);
+}
+
+.active-sub {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.cards {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 16px;
+  padding: 14px 16px 16px;
+  position: relative;
+}
+
+.card.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent), 0 0 24px var(--active-glow);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.active-tag {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--bg);
+  background: var(--accent);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.avail-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--bad);
+  color: var(--bad);
+  white-space: nowrap;
+}
+
+.avail-pill.live { color: var(--ok); border-color: var(--ok); }
+.avail-pill.stale { color: var(--warn); border-color: var(--warn); }
+
+.card-rows {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 14px;
+  margin-bottom: 12px;
+}
+
+.card-rows .full { grid-column: 1 / -1; }
+
+.row-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+  margin-bottom: 1px;
+}
+
+.row-value {
+  font-size: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
+.row-value.muted {
+  color: var(--text-dim);
+  font-weight: 500;
+  font-size: 14px;
+}
+
+.select-button {
+  width: 100%;
+  min-height: 50px;
+  border-radius: 12px;
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.select-button:disabled {
+  opacity: 0.4;
+  border-color: var(--card-border);
+  color: var(--text-dim);
+}
+
+.select-button.is-active {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.safety-note {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  text-align: center;
+  padding: 4px 8px 0;
+}
+
+.confirm-sheet {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  z-index: 20;
+}
+
+.confirm-card {
+  width: 100%;
+  max-width: 480px;
+  background: var(--bg-elevated);
+  border-top-left-radius: 20px;
+  border-top-right-radius: 20px;
+  padding: 20px 18px calc(20px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--card-border);
+}
+
+.confirm-title {
+  font-size: 13px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.confirm-name {
+  font-size: 26px;
+  font-weight: 800;
+  margin: 4px 0 2px;
+}
+
+.confirm-detail {
+  font-size: 13px;
+  color: var(--text-dim);
+  margin-bottom: 18px;
+}
+
+.confirm-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.confirm-cancel, .confirm-ok {
+  flex: 1;
+  min-height: 52px;
+  border-radius: 12px;
+  font-size: 16px;
+  font-weight: 700;
+  border: 1px solid var(--card-border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.confirm-ok {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+
+@media (min-width: 420px) {
+  .active-value { font-size: 38px; }
+}
