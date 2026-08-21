@@ -518,20 +518,17 @@ module.exports = function (app) {
       routeName: valueOf(routeNameNode) && typeof routeNameNode.value === 'string' && routeNameNode.value
         ? routeNameNode.value
         : sourceConfig.label,
-      // Fallback names must vary with the actual waypoint, not be fixed
-      // literals: signalk-st4000-control's emittedNavSignature() (and, from
-      // there, the ST4000's own Waypoint Advance alarm, which fires purely
-      // on the transmitted destination waypoint ID changing) both depend on
-      // this string actually changing when the real target changes.
-      // Sources with no name/ID of their own -- AvNav's own SignalK output
-      // is bare lat/lon, no name/ID field at all -- used to fall through to
-      // the hardcoded literals 'WP1'/'WP0' every time, so every real
-      // waypoint advance looked identical downstream and the ST4000 never
-      // saw a change worth alarming about (confirmed live: AvNav advanced
-      // WP1 -> WP2, calcValues' bearing/distance updated, but the AP kept
-      // holding the old track because the ID it was fed never moved).
-      nextPointName: (valueOf(nextNameNode) && nextNameNode.value) || positionFallbackName(nextPosition, 'W'),
-      previousPointName: (valueOf(previousNameNode) && previousNameNode.value) || positionFallbackName(previousPosition, 'P'),
+      // Fallback ids must actually vary with the real waypoint -- the ST4000
+      // detects a Waypoint Advance purely by the destination id changing in
+      // an otherwise valid sentence stream, so a fixed literal here (the
+      // original bug) silently breaks that for any source with no name/ID
+      // of its own (AvNav's own output is bare lat/lon). Plain sequential
+      // integers ("1", "2", "3", ...) rather than a hash: oldest, most
+      // conservative waypoint-id shape there is, matching how early Loran-C
+      // /GPS units numbered waypoints, not a hash string with case/length
+      // pitfalls of its own.
+      nextPointName: (valueOf(nextNameNode) && nextNameNode.value) || sequentialWaypointId(nextPosition),
+      previousPointName: (valueOf(previousNameNode) && previousNameNode.value) || sequentialWaypointId(previousPosition),
       previousPosition,
       previousPositionIsVesselStart,
       nextPosition,
@@ -543,6 +540,8 @@ module.exports = function (app) {
   }
 
   const routeStartLatches = {}
+  const waypointIdRegistry = []
+  let nextWaypointId = 1
 
   function getLatchedPreviousPosition (id, coursePath, position, nextPosition) {
     if (!position || !nextPosition) {
@@ -651,36 +650,25 @@ module.exports = function (app) {
     return a && b && a.latitude === b.latitude && a.longitude === b.longitude
   }
 
-  // Deterministic short id from a waypoint's own coordinates: stable while
-  // the position is unchanged (the same waypoint keeps producing the same
-  // id every tick), different as soon as the position genuinely differs
-  // (the next real waypoint always produces a different one). 6-decimal
-  // precision (~0.1m) is far tighter than any real waypoint spacing, so
-  // two distinct waypoints colliding is not a practical concern.
-  //
-  // Kept deliberately short -- 1-char prefix + 4 base-36 digits = 5 chars
-  // total. The original bug traded a fixed 3-char literal ('WP0'/'WP1')
-  // for what briefly became a 7-9 char hash once this fallback started
-  // actually varying per waypoint; that's plausibly still an unusual
-  // waypoint-ID shape for a device this old, which likely only ever saw
-  // short classic-GPS-style ids (e.g. "001"). 36^4 (~1.68M) values is far
-  // more than enough to avoid collisions across the handful of waypoints
-  // in one real route.
-  function positionFallbackName (position, prefix) {
+  // Plain incrementing integer per distinct waypoint position seen so far,
+  // shared across next/previousPoint so a route's points get consistent
+  // consecutive numbers (1, 2, 3, ...) as it's traversed. The same position
+  // always gets the same id back; a genuinely new position always gets a
+  // new, higher one -- never reused, never ambiguous. Kept as a small
+  // linear-scan array rather than any smarter structure since one route's
+  // worth of waypoints is a handful of entries at most.
+  function sequentialWaypointId (position) {
     if (!position) {
       return undefined
     }
-    const key = `${position.latitude.toFixed(6)},${position.longitude.toFixed(6)}`
-    let hash = 0
-    for (let i = 0; i < key.length; i += 1) {
-      hash = (hash * 31 + key.charCodeAt(i)) | 0
+    const existing = waypointIdRegistry.find(entry => samePosition(entry.position, position))
+    if (existing) {
+      return existing.id
     }
-    // .toUpperCase(): toString(36) produces lowercase a-z. Traditional NMEA
-    // waypoint IDs are conventionally uppercase alphanumeric (matches the
-    // original 'WP0'/'WP1' literals this replaced) -- an old, strict parser
-    // could plausibly choke on an unexpected lowercase letter in an ID
-    // field even though the sentence's overall structure is unchanged.
-    return `${prefix}${(Math.abs(hash) % 1679616).toString(36).toUpperCase().padStart(4, '0')}`
+    const id = String(nextWaypointId)
+    nextWaypointId += 1
+    waypointIdRegistry.push({ position, id })
+    return id
   }
 
   function angularDistance (from, to) {
