@@ -675,7 +675,12 @@ module.exports = function (app) {
     for (let i = 0; i < key.length; i += 1) {
       hash = (hash * 31 + key.charCodeAt(i)) | 0
     }
-    return `${prefix}${(Math.abs(hash) % 1679616).toString(36).padStart(4, '0')}`
+    // .toUpperCase(): toString(36) produces lowercase a-z. Traditional NMEA
+    // waypoint IDs are conventionally uppercase alphanumeric (matches the
+    // original 'WP0'/'WP1' literals this replaced) -- an old, strict parser
+    // could plausibly choke on an unexpected lowercase letter in an ID
+    // field even though the sentence's overall structure is unchanged.
+    return `${prefix}${(Math.abs(hash) % 1679616).toString(36).toUpperCase().padStart(4, '0')}`
   }
 
   function angularDistance (from, to) {
