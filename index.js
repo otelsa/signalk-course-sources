@@ -530,8 +530,8 @@ module.exports = function (app) {
       // saw a change worth alarming about (confirmed live: AvNav advanced
       // WP1 -> WP2, calcValues' bearing/distance updated, but the AP kept
       // holding the old track because the ID it was fed never moved).
-      nextPointName: (valueOf(nextNameNode) && nextNameNode.value) || positionFallbackName(nextPosition, 'WP'),
-      previousPointName: (valueOf(previousNameNode) && previousNameNode.value) || positionFallbackName(previousPosition, 'PV'),
+      nextPointName: (valueOf(nextNameNode) && nextNameNode.value) || positionFallbackName(nextPosition, 'W'),
+      previousPointName: (valueOf(previousNameNode) && previousNameNode.value) || positionFallbackName(previousPosition, 'P'),
       previousPosition,
       previousPositionIsVesselStart,
       nextPosition,
@@ -657,6 +657,15 @@ module.exports = function (app) {
   // (the next real waypoint always produces a different one). 6-decimal
   // precision (~0.1m) is far tighter than any real waypoint spacing, so
   // two distinct waypoints colliding is not a practical concern.
+  //
+  // Kept deliberately short -- 1-char prefix + 4 base-36 digits = 5 chars
+  // total. The original bug traded a fixed 3-char literal ('WP0'/'WP1')
+  // for what briefly became a 7-9 char hash once this fallback started
+  // actually varying per waypoint; that's plausibly still an unusual
+  // waypoint-ID shape for a device this old, which likely only ever saw
+  // short classic-GPS-style ids (e.g. "001"). 36^4 (~1.68M) values is far
+  // more than enough to avoid collisions across the handful of waypoints
+  // in one real route.
   function positionFallbackName (position, prefix) {
     if (!position) {
       return undefined
@@ -666,7 +675,7 @@ module.exports = function (app) {
     for (let i = 0; i < key.length; i += 1) {
       hash = (hash * 31 + key.charCodeAt(i)) | 0
     }
-    return `${prefix}${Math.abs(hash).toString(36)}`
+    return `${prefix}${(Math.abs(hash) % 1679616).toString(36).padStart(4, '0')}`
   }
 
   function angularDistance (from, to) {
