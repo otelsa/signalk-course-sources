@@ -518,8 +518,20 @@ module.exports = function (app) {
       routeName: valueOf(routeNameNode) && typeof routeNameNode.value === 'string' && routeNameNode.value
         ? routeNameNode.value
         : sourceConfig.label,
-      nextPointName: (valueOf(nextNameNode) && nextNameNode.value) || (nextPosition ? 'WP1' : undefined),
-      previousPointName: (valueOf(previousNameNode) && previousNameNode.value) || (previousPosition ? 'WP0' : undefined),
+      // Fallback names must vary with the actual waypoint, not be fixed
+      // literals: signalk-st4000-control's emittedNavSignature() (and, from
+      // there, the ST4000's own Waypoint Advance alarm, which fires purely
+      // on the transmitted destination waypoint ID changing) both depend on
+      // this string actually changing when the real target changes.
+      // Sources with no name/ID of their own -- AvNav's own SignalK output
+      // is bare lat/lon, no name/ID field at all -- used to fall through to
+      // the hardcoded literals 'WP1'/'WP0' every time, so every real
+      // waypoint advance looked identical downstream and the ST4000 never
+      // saw a change worth alarming about (confirmed live: AvNav advanced
+      // WP1 -> WP2, calcValues' bearing/distance updated, but the AP kept
+      // holding the old track because the ID it was fed never moved).
+      nextPointName: (valueOf(nextNameNode) && nextNameNode.value) || positionFallbackName(nextPosition, 'WP'),
+      previousPointName: (valueOf(previousNameNode) && previousNameNode.value) || positionFallbackName(previousPosition, 'PV'),
       previousPosition,
       previousPositionIsVesselStart,
       nextPosition,
@@ -637,6 +649,24 @@ module.exports = function (app) {
 
   function samePosition (a, b) {
     return a && b && a.latitude === b.latitude && a.longitude === b.longitude
+  }
+
+  // Deterministic short id from a waypoint's own coordinates: stable while
+  // the position is unchanged (the same waypoint keeps producing the same
+  // id every tick), different as soon as the position genuinely differs
+  // (the next real waypoint always produces a different one). 6-decimal
+  // precision (~0.1m) is far tighter than any real waypoint spacing, so
+  // two distinct waypoints colliding is not a practical concern.
+  function positionFallbackName (position, prefix) {
+    if (!position) {
+      return undefined
+    }
+    const key = `${position.latitude.toFixed(6)},${position.longitude.toFixed(6)}`
+    let hash = 0
+    for (let i = 0; i < key.length; i += 1) {
+      hash = (hash * 31 + key.charCodeAt(i)) | 0
+    }
+    return `${prefix}${Math.abs(hash).toString(36)}`
   }
 
   function angularDistance (from, to) {
