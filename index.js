@@ -268,6 +268,10 @@ module.exports = function (app) {
     const values = [
       { path: 'navigation.courseSources.active', value: controlState.selected },
       {
+        path: 'navigation.courseSources.activeLabel',
+        value: controlState.selected === 'none' ? 'None' : (SOURCE_DEFS[controlState.selected] || {}).label || controlState.selected
+      },
+      {
         path: 'navigation.courseSources.mode',
         value: (modeNode && typeof modeNode.value === 'string') ? modeNode.value : null
       }
@@ -275,7 +279,11 @@ module.exports = function (app) {
     const meta = [
       {
         path: 'navigation.courseSources.active',
-        value: { description: 'Which of the known route sources is currently selected as the one republished to navigation.course.*. Persisted across restarts. Never switches itself -- only a human pick (via this plugin\'s webapp, or PUT .../select) changes it.' }
+        value: { description: 'Which of the known route sources is currently selected as the one republished to navigation.course.*. Persisted across restarts. Never switches itself -- only a human pick (via this plugin\'s webapp, or PUT .../select) changes it. A raw key (e.g. "avnav") -- consumers wanting a display string should use .activeLabel instead of maintaining their own translation table, so adding a source here never requires a matching change downstream.' }
+      },
+      {
+        path: 'navigation.courseSources.activeLabel',
+        value: { description: 'Human-readable form of .active (SOURCE_DEFS[id].label, e.g. "AvNav"), or "None" when nothing is selected. This is the one downstream consumers should display -- keeps them from needing their own copy of the source list.' }
       },
       {
         path: 'navigation.courseSources.mode',

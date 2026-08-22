@@ -55,7 +55,15 @@ three sources' latches don't clobber each other on the dashboard.
 - `navigation.course.previousPoint` / `navigation.course.nextPoint` --
   the selected source's route, or `null` while unavailable/`"none"`
 - `navigation.courseSources.active` -- the persisted selection
-  (`orca`/`axiom`/`avnav`/`none`)
+  (`orca`/`axiom`/`avnav`/`none`), a raw key meant for this plugin's own
+  matching, not for display
+- `navigation.courseSources.activeLabel` -- `SOURCE_DEFS[id].label` (e.g.
+  `"AvNav"`), or `"None"`. The one downstream consumers (currently
+  `signalk-st4000-control`'s webapp) should actually display -- keeps them
+  from needing their own copy of the source list, so adding a fourth
+  source here (a B&G plotter, say) never requires a matching change
+  downstream, only a new `SOURCE_DEFS` entry and match pattern in this
+  plugin
 - `navigation.courseSources.mode` -- mirrors `signalk-st4000-control`'s
   control mode (`route`/`magnetic`/`gps`), informational only; the selected
   course source only drives the autopilot while this is `route`
