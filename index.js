@@ -679,6 +679,14 @@ module.exports = function (app) {
     return id
   }
 
+  // angularDistance/initialBearing/toRadians/normalizeRadians/clamp/
+  // isFiniteNumber/EARTH_RADIUS_M below are duplicated near-verbatim in
+  // signalk-st4000-control and signalk-dock-simulator's own index.js --
+  // deliberately not factored into a shared local module, since that would
+  // make each plugin's installability depend on a sibling directory
+  // existing at a fixed relative path, unlike every other independently-
+  // installable Signal K plugin. Fix a bug in one of these, check the
+  // other two.
   function angularDistance (from, to) {
     const phi1 = toRadians(from.latitude)
     const phi2 = toRadians(to.latitude)

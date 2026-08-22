@@ -1,7 +1,7 @@
 {
   "name": "signalk-course-sources",
   "version": "0.1.0",
-  "description": "Read-only dashboard for the boat's known course/route sources (Orca, Axiom, AvNav), with a mobile picker that hands the actual switch to signalk-st4000-control's own persisted, non-auto-switching state.",
+  "description": "Owns and republishes the boat's active route (Orca/Axiom/AvNav) into navigation.course.*, with a mobile dashboard to view all three side by side and pick which one is active. Never auto-switches on missing/stale data.",
   "main": "index.js",
   "signalk-plugin-enabled-by-default": false,
   "keywords": [
