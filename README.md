@@ -78,6 +78,19 @@ paths -- readable via
 `/signalk/v1/api/vessels/self/navigation/courseSources` (and
 `.../navigation/course`) without login, same as heading/position.
 
+## Geo math
+
+Distance and great-circle bearing use
+[`geolib`](https://www.npmjs.com/package/geolib) rather than hand-rolled
+haversine/bearing formulas -- the same functions used to be duplicated
+near-verbatim across this plugin, `signalk-st4000-control`, and
+`signalk-dock-simulator`. `EARTH_RADIUS_M` matches geolib's own
+WGS84-equatorial-radius constant (was the mean radius before; the
+~7km/0.11% difference doesn't matter at these distances) so every geolib
+call and this plugin's own remaining `calculateCrossTrackErrorFrom`
+(geolib has no *signed* cross-track function, only an unsigned
+`getDistanceFromLine`) agree on the same sphere.
+
 ## Webapp
 
 Mobile-first, tuned for a phone at the helm (tested against a Samsung S24's

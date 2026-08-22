@@ -2,6 +2,7 @@
 
 const fs = require('fs')
 const path = require('path')
+const geolib = require('geolib')
 
 // Owns "which of the known course/route sources (Orca / Axiom / AvNav) is
 // currently steering the boat". This is the ONLY plugin that writes
@@ -30,7 +31,14 @@ module.exports = function (app) {
     description: 'Owns and republishes the boat\'s active route (Orca/Axiom/AvNav) into navigation.course.*, with a mobile dashboard to view all three side by side and pick which one is active. Never auto-switches on missing/stale data.'
   }
 
-  const EARTH_RADIUS_M = 6371008.8
+  // geolib's own WGS84-equatorial-radius constant (its getDistance() hardcodes
+  // this internally with no override) -- kept as a local alias so
+  // calculateCrossTrackErrorFrom()'s own asin-based formula (geolib has no
+  // signed equivalent, only the unsigned getDistanceFromLine()) stays
+  // consistent with what every geolib call elsewhere in this file assumes.
+  // Was 6371008.8 (mean radius) before adopting geolib; the ~7km/0.11%
+  // difference is well below GPS accuracy and irrelevant at these distances.
+  const EARTH_RADIUS_M = 6378137
 
   // Kept in sync by hand with signalk-st4000-control's DEFAULT_ROUTE_SOURCE_MATCH.
   // If that plugin's routeSource*Match settings are ever customized away from
@@ -484,7 +492,7 @@ module.exports = function (app) {
     const distanceNode = selectedNode(app.getSelfPath(`${coursePath}.nextPoint.distance`), match)
     const distance = firstFinite(
       numberOf(distanceNode),
-      position && nextPosition ? angularDistance(position, nextPosition) * EARTH_RADIUS_M : undefined
+      position && nextPosition ? geolib.getDistance(position, nextPosition, 0.0001) : undefined
     )
 
     const bearingTrueNode = selectedNode(app.getSelfPath(`${coursePath}.nextPoint.bearingTrue`), match)
@@ -679,14 +687,11 @@ module.exports = function (app) {
     return id
   }
 
-  // angularDistance/initialBearing/toRadians/normalizeRadians/clamp/
-  // isFiniteNumber/EARTH_RADIUS_M below are duplicated near-verbatim in
-  // signalk-st4000-control and signalk-dock-simulator's own index.js --
-  // deliberately not factored into a shared local module, since that would
-  // make each plugin's installability depend on a sibling directory
-  // existing at a fixed relative path, unlike every other independently-
-  // installable Signal K plugin. Fix a bug in one of these, check the
-  // other two.
+  // The one piece geolib has no signed equivalent for: getDistanceFromLine()
+  // exists but only returns an unsigned distance, and
+  // calculateCrossTrackErrorFrom() needs the sign (which side of the track).
+  // Returns the angular (radius-independent) distance in radians -- this
+  // formula's own asin step needs that unit, not metres.
   function angularDistance (from, to) {
     const phi1 = toRadians(from.latitude)
     const phi2 = toRadians(to.latitude)
@@ -696,13 +701,13 @@ module.exports = function (app) {
     return 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine))
   }
 
+  // Kept as a named wrapper (radians out, matching every call site's
+  // existing convention, including calculateCrossTrackErrorFrom()'s
+  // theta13 - theta12 difference -- sin() is 2*pi-periodic, so geolib's
+  // 0-360 degree normalization feeding that difference is equivalent to
+  // this function's previous raw atan2 range).
   function initialBearing (from, to) {
-    const phi1 = toRadians(from.latitude)
-    const phi2 = toRadians(to.latitude)
-    const deltaLambda = toRadians(to.longitude - from.longitude)
-    const y = Math.sin(deltaLambda) * Math.cos(phi2)
-    const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(deltaLambda)
-    return Math.atan2(y, x)
+    return toRadians(geolib.getGreatCircleBearing(from, to))
   }
 
   function normalizeRadians (radians) {
