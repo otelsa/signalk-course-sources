@@ -828,26 +828,44 @@ test('default metadata is published for active/activeLabel/mode and each source\
 
 // --- Robustness / security --------------------------------------------------
 
-// Documents current, accepted-for-now behavior -- see the conversation
-// this test suite was introduced in: unlike signalk-st4000-control's
-// getFreshPosition/toLatLon (which range-check with isValidLatitude/
-// isValidLongitude), getSourceData() here only checks isFiniteNumber, so
-// a corrupt-but-finite coordinate (e.g. latitude: 999) is accepted as
-// "available". Downstream, signalk-st4000-control's own read of
-// navigation.course.nextPoint does range-check, so a bad value here
-// can't actually reach the AP -- but this plugin's own dashboard would
-// show a bogus "available" for that source. Flagged as a finding, not
-// fixed here (this suite's job is to describe current behavior, not to
-// silently change it).
-test('a corrupt (finite but impossible) position from a source is currently still accepted (no lat/lon range check here)', () => {
+test('a corrupt (finite but impossible) position from a source is treated as no position at all', () => {
   const app = createMockApp()
   setupOwnVessel(app)
   app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', ORCA_SOURCE, { latitude: 999, longitude: 16.39 })
   const plugin = buildPluginWithApp(app)
   plugin.start({})
 
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.available'), true)
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.nextPoint').position.latitude, 999)
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.available'), false,
+    'an out-of-range latitude must never be shown as a good, available reading')
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.nextPoint'), null)
+
+  plugin.stop()
+})
+
+test('a corrupt own vessel position (navigation.position) is treated the same way, not just source positions', () => {
+  const app = createMockApp()
+  app._setPath('navigation.position', { latitude: 54.43, longitude: 999 })
+  setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
+  const plugin = buildPluginWithApp(app)
+
+  assert.doesNotThrow(() => plugin.start({}))
+  // No crash, and the bogus own-position simply isn't used for the
+  // distance/bearing fallback calculation (no position to calculate from).
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.available'), true,
+    'the source\'s own valid position must still be usable even if the own vessel position is corrupt')
+
+  plugin.stop()
+})
+
+test('valid boundary position values (+/-90 latitude, +/-180 longitude) are accepted, not just the interior', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  setupOrca(app, { nextPosition: { latitude: 90, longitude: -180 } })
+  const plugin = buildPluginWithApp(app)
+  plugin.start({})
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.available'), true,
+    'the exact +/-90/+/-180 boundary must count as valid, not be off-by-one excluded')
 
   plugin.stop()
 })

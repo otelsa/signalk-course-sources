@@ -451,7 +451,12 @@ module.exports = function (app) {
       }
       if (!fresh) {
         const freshXte = xteNode && isFresh(xteNode, opts.maxAgeSeconds) ? xteNode : null
-        const freshNextPos = nextPosNode && isFresh(nextPosNode, opts.maxAgeSeconds) ? nextPosNode : null
+        // A fresh-but-corrupt position (finite, but out of lat/lon range)
+        // must not count as "available" -- toLatLon() would already null
+        // it out of the returned nextPosition either way, but without this
+        // check the source would still be reported available with no
+        // usable position at all.
+        const freshNextPos = nextPosNode && isFresh(nextPosNode, opts.maxAgeSeconds) && toLatLon(nextPosNode.value) ? nextPosNode : null
         if (freshXte || freshNextPos) {
           fresh = { coursePath, xteNode: freshXte, nextPosNode: freshNextPos }
         }
@@ -465,17 +470,11 @@ module.exports = function (app) {
     }
 
     const coursePath = chosen.coursePath
-    const nextPosition = valueOf(chosen.nextPosNode) &&
-      isFiniteNumber(chosen.nextPosNode.value.latitude) && isFiniteNumber(chosen.nextPosNode.value.longitude)
-      ? { latitude: chosen.nextPosNode.value.latitude, longitude: chosen.nextPosNode.value.longitude }
-      : undefined
+    const nextPosition = valueOf(chosen.nextPosNode) ? toLatLon(chosen.nextPosNode.value) : undefined
     const crossTrackError = chosen.xteNode && isFiniteNumber(chosen.xteNode.value) ? chosen.xteNode.value : undefined
 
     const previousPosNode = selectedNode(app.getSelfPath(`${coursePath}.previousPoint.position`), match)
-    let previousPosition = valueOf(previousPosNode) &&
-      isFiniteNumber(previousPosNode.value.latitude) && isFiniteNumber(previousPosNode.value.longitude)
-      ? { latitude: previousPosNode.value.latitude, longitude: previousPosNode.value.longitude }
-      : undefined
+    let previousPosition = valueOf(previousPosNode) ? toLatLon(previousPosNode.value) : undefined
     let previousPositionIsVesselStart = false
     // Some sources (AvNav in particular) only ever supply a nextPoint, no
     // distinct previousPoint/track-start. Rather than treat the whole route
@@ -658,8 +657,34 @@ module.exports = function (app) {
 
   function getFreshPosition (node, maxAgeSeconds) {
     if (!isFresh(node, maxAgeSeconds)) return undefined
-    if (!node.value || !isFiniteNumber(node.value.latitude) || !isFiniteNumber(node.value.longitude)) return undefined
-    return { latitude: node.value.latitude, longitude: node.value.longitude }
+    return toLatLon(node.value)
+  }
+
+  // A corrupt-but-finite coordinate (a stray upstream bug, not malformed
+  // wire data -- this plugin never touches raw NMEA/N2K itself, only
+  // already-parsed Signal K values) would otherwise be accepted as a real
+  // waypoint: isFiniteNumber alone lets e.g. latitude: 999 through, which
+  // then shows up as "available" on the dashboard and, if this source is
+  // ever selected, gets forwarded to navigation.course.nextPoint --
+  // signalk-st4000-control's own read of that path does range-check, so it
+  // can't actually reach the AP, but this plugin's own dashboard shouldn't
+  // show a bogus reading as good in the meantime. Deliberately not
+  // geolib's own isValidLatitude/isValidLongitude: those also accept
+  // numeric strings and sexagesimal (DMS) notation, more lenient than this
+  // check should be -- the point is catching an already-wrong *number* on
+  // a Signal K path, not parsing looser input formats.
+  function isValidLatitude (value) {
+    return isFiniteNumber(value) && value >= -90 && value <= 90
+  }
+
+  function isValidLongitude (value) {
+    return isFiniteNumber(value) && value >= -180 && value <= 180
+  }
+
+  function toLatLon (position) {
+    return position && isValidLatitude(position.latitude) && isValidLongitude(position.longitude)
+      ? { latitude: position.latitude, longitude: position.longitude }
+      : undefined
   }
 
   function samePosition (a, b) {

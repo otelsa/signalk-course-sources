@@ -129,16 +129,20 @@ itself only ever changes via `POST /select`.
 
 ### Input validation
 
-Unlike `signalk-st4000-control`'s `getFreshPosition`/`toLatLon` (which
-range-check with `isValidLatitude`/`isValidLongitude`), `getSourceData()`
-here only checks `isFiniteNumber` on a source-provided position -- a
-corrupt-but-finite coordinate (e.g. `latitude: 999`) is currently
-accepted as `available: true` and would show up as a valid-looking
-waypoint on the dashboard. It can't actually reach the AP: downstream,
-`signalk-st4000-control`'s own read of `navigation.course.nextPoint` does
-range-check. Documented as a test (`test/index.test.js`) rather than
-silently fixed, since range-checking every numeric field here is a
-larger, separate change from writing the test suite that found it.
+Position fields (a source's own next/previousPoint, and this vessel's own
+`navigation.position`) are range-checked with `isValidLatitude`/
+`isValidLongitude` (`-90..90`/`-180..180`), not just `isFiniteNumber` --
+matching `signalk-st4000-control`'s own `getFreshPosition`/`toLatLon`.
+A corrupt-but-finite coordinate (e.g. `latitude: 999`, a stray upstream
+bug rather than malformed wire data -- this plugin never touches raw
+NMEA/N2K itself) is treated as no position at all: `available` goes
+`false` for that source and its `nextPoint`/`previousPoint` publish as
+`null`, the same as if the source had reported nothing. Before this was
+added, `getSourceData()` only checked finiteness, so a corrupt-but-finite
+position was shown as a valid, "available" waypoint on the dashboard --
+it could never actually reach the AP either way, since
+`signalk-st4000-control`'s own read of `navigation.course.nextPoint`
+already range-checks, but the dashboard itself would have been wrong.
 
 `.github/workflows/signalk-ci.yml` runs this via Signal K's official
 reusable plugin CI workflow on every push -- Linux (x64 + arm64), macOS,
