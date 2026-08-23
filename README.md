@@ -99,3 +99,47 @@ Mobile-first, tuned for a phone at the helm (tested against a Samsung S24's
 tabular numerals for the live readouts. Selecting a source requires a
 second, explicit confirm tap (bottom sheet) -- no single accidental tap can
 change what the autopilot is steering from.
+
+## Testing
+
+`test/index.test.js` uses Node's built-in test runner (`node --test`, no
+added dependency) -- run with `npm test`. Covers the REST API
+(GET/POST `/select`, including rejection of an unrecognised or
+prototype-pollution-shaped `source`), control-state persistence and the
+one-time migration from `signalk-st4000-control`'s legacy file, regex
+match compilation (including an invalid pattern falling back to the
+default rather than crashing `plugin.start`), and -- the largest part --
+`getSourceData`'s freshness/fallback logic: the fresh-vs-stale
+last-known-display distinction, `coursePaths` fallback order (including
+Axiom's legacy `navigation.axiomBridge`), the calculated-XTE/distance/
+bearing fallbacks (and that a source's own `0` isn't replaced by them),
+the previousPoint latch (stays put across cycles with the same
+destination, re-latches on a real advance), the sequential fallback
+waypoint id, and the multi-source `values{}` merge (including a
+single-source node with no `values{}` at all, and two matching entries
+where the newer one must win).
+
+The safety-critical behavior gets its own explicit tests: a fresh route
+is only ever published for the *selected* source, `"none"` and a stale
+selected source both void the route, voiding happens once and not on
+every subsequent cycle, and -- the specific bug this whole project
+started from -- **the selected source going stale never causes a
+silent switch to a different, still-available one**; the selection
+itself only ever changes via `POST /select`.
+
+### Input validation
+
+Unlike `signalk-st4000-control`'s `getFreshPosition`/`toLatLon` (which
+range-check with `isValidLatitude`/`isValidLongitude`), `getSourceData()`
+here only checks `isFiniteNumber` on a source-provided position -- a
+corrupt-but-finite coordinate (e.g. `latitude: 999`) is currently
+accepted as `available: true` and would show up as a valid-looking
+waypoint on the dashboard. It can't actually reach the AP: downstream,
+`signalk-st4000-control`'s own read of `navigation.course.nextPoint` does
+range-check. Documented as a test (`test/index.test.js`) rather than
+silently fixed, since range-checking every numeric field here is a
+larger, separate change from writing the test suite that found it.
+
+`.github/workflows/signalk-ci.yml` runs this via Signal K's official
+reusable plugin CI workflow on every push -- Linux (x64 + arm64), macOS,
+Windows, and armv7 (Cerbo GX).

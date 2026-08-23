@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "description": "Owns and republishes the boat's active route (Orca/Axiom/AvNav) into navigation.course.*, with a mobile dashboard to view all three side by side and pick which one is active. Never auto-switches on missing/stale data.",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "dependencies": {
     "geolib": "^3.3.14"
   },
