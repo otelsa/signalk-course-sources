@@ -46,6 +46,9 @@ function createMockApp () {
     getDataDirPath () {
       return dataDir
     },
+    // isServerApiOnlyEnabled() reads this the same way other plugins in
+    // this project already read/write app.config.settings.
+    config: { settings: {} },
     // The Manual (API) source reads this directly, not navigation.course.*
     // via getSelfPath -- see API_SOURCE_ID's comment in index.js for why
     // those are two disconnected representations on a real server.
@@ -297,7 +300,8 @@ test('POST /select rejects an unrecognised source with 400 and does not change t
 
   const res = routes.post({ source: 'garmin' })
   assert.equal(res.statusCode, 400)
-  assert.match(res.body.error, /orca, axiom, avnav, api, none/)
+  assert.match(res.body.error, /orca, axiom, avnav, none/)
+  assert.doesNotMatch(res.body.error, /\bapi\b/, 'api must not be offered as valid while enableManualApiSource is off (the default)')
   assert.equal(routes.get().body.selected, 'orca', 'a rejected POST must not change the stored selection')
 
   plugin.stop()
@@ -706,7 +710,7 @@ test('the api source reads app.getCourse() directly, not navigation.course.* via
   setupOwnVessel(app)
   app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
   const plugin = buildPluginWithApp(app)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { enableManualApiSource: true })
   await flushApiSourceRefresh()
   tick() // the cache refreshed during the first cycle is read on the second
 
@@ -721,7 +725,7 @@ test('the api source reports unavailable when getCourse() has no destination set
   setupOwnVessel(app)
   app._setCourse({ startTime: null, targetArrivalTime: null, arrivalCircle: 0, activeRoute: null, nextPoint: null, previousPoint: null })
   const plugin = buildPluginWithApp(app)
-  plugin.start({})
+  plugin.start({ enableManualApiSource: true })
 
   assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false)
 
@@ -733,7 +737,7 @@ test('a getCourse() failure is logged and leaves the api source unavailable, not
   setupOwnVessel(app)
   app._setCourseError(new Error('boom'))
   const plugin = buildPluginWithApp(app)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { enableManualApiSource: true })
   await flushApiSourceRefresh()
 
   assert.doesNotThrow(() => tick())
@@ -749,7 +753,7 @@ test('the api source works fine with no app.getCourse at all -- an older signalk
   setupOwnVessel(app)
   const plugin = buildPluginWithApp(app)
 
-  assert.doesNotThrow(() => plugin.start({}))
+  assert.doesNotThrow(() => plugin.start({ enableManualApiSource: true }))
   assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false)
 
   plugin.stop()
@@ -762,7 +766,7 @@ test('ageSeconds for the api source reflects the destination\'s own startTime, h
   course.startTime = new Date(Date.now() - 999000).toISOString() // ~999s ago
   app._setCourse(course)
   const plugin = buildPluginWithApp(app)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { enableManualApiSource: true })
   await flushApiSourceRefresh()
   tick()
 
@@ -779,7 +783,7 @@ test('the api source can be selected and becomes the published route, same as an
   app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
   const plugin = buildPluginWithApp(app)
   const routes = registerSelectRoutes(plugin)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { enableManualApiSource: true })
   await flushApiSourceRefresh()
   tick()
 
@@ -798,13 +802,76 @@ test('a calculated XTE is offered for the api source too, same as Axiom/AvNav', 
   setupOwnVessel(app, { latitude: 54.435, longitude: 16.38 }) // off the direct line
   app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
   const plugin = buildPluginWithApp(app)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { enableManualApiSource: true })
   await flushApiSourceRefresh()
   tick()
 
   assert.ok(Number.isFinite(latestMessageValue(app, 'navigation.courseSources.api.crossTrackError')))
 
   plugin.stop()
+})
+
+// --- enableManualApiSource: the config toggle and its precondition -------
+
+test('the api source is unavailable and not selectable while enableManualApiSource is off, even with a real destination set', async () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
+  const plugin = buildPluginWithApp(app)
+  const routes = registerSelectRoutes(plugin)
+  plugin.start({}) // enableManualApiSource defaults to false
+  await flushApiSourceRefresh()
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.enabled'), false)
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false,
+    'a real destination existing server-side must not make this source usable while the toggle is off')
+
+  const res = routes.post({ source: 'api' })
+  assert.equal(res.statusCode, 400, 'must not be selectable while disabled')
+
+  plugin.stop()
+})
+
+test('enabled is published as true once enableManualApiSource is on', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  const plugin = buildPluginWithApp(app)
+  plugin.start({ enableManualApiSource: true })
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.enabled'), true)
+
+  plugin.stop()
+})
+
+test('serverApiOnlyOk reflects the required courseApi.apiOnly server setting', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  const plugin = buildPluginWithApp(app)
+
+  plugin.start({ enableManualApiSource: true })
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.serverApiOnlyOk'), false,
+    'app.config.settings.courseApi.apiOnly is not set in this test\'s mock app by default')
+  plugin.stop()
+
+  app.config.settings.courseApi = { apiOnly: true }
+  const plugin2 = buildPluginWithApp(app)
+  plugin2.start({ enableManualApiSource: true })
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.serverApiOnlyOk'), true)
+  plugin2.stop()
+})
+
+test('a persisted "api" selection falls back to orca if enableManualApiSource is off on the next start', () => {
+  const app = createMockApp()
+  const plugin = buildPluginWithApp(app)
+  plugin.start({ enableManualApiSource: true })
+  registerSelectRoutes(plugin).post({ source: 'api' })
+  plugin.stop()
+
+  const plugin2 = buildPluginWithApp(app)
+  plugin2.start({}) // toggle off this time
+  assert.equal(registerSelectRoutes(plugin2).get().body.selected, 'orca',
+    'a selection the current config no longer allows must not be silently kept')
+  plugin2.stop()
 })
 
 // --- publishSelectedRoute / clearCourseRouteOnce: safety-critical ----------

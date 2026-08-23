@@ -231,6 +231,13 @@ body {
   font-size: 14px;
 }
 
+.warn-row {
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 4px 16px 0;
+}
+
 .select-button {
   width: 100%;
   min-height: 50px;

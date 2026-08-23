@@ -20,6 +20,7 @@ const SOURCE_LABELS = {
   api: 'Manual (API)'
 }
 const SOURCE_ORDER = ['orca', 'axiom', 'avnav', 'api']
+const API_SOURCE_ID = 'api'
 
 const state = {
   sources: {},
@@ -85,6 +86,7 @@ function buildCards () {
         </div>
         <span class="avail-pill" id="avail-${id}">…</span>
       </div>
+      ${id === API_SOURCE_ID ? `<div class="row-value warn-row hidden" id="warn-${id}"></div>` : ''}
       <div class="card-rows">
         <div class="full">
           <div class="row-label">Route / nächster WP</div>
@@ -163,7 +165,11 @@ function parseSource (raw) {
     distance: nodeValue(raw.distance),
     bearingTrue: nodeValue(raw.bearingTrue),
     bearingMagnetic: nodeValue(raw.bearingMagnetic),
-    crossTrackError: nodeValue(raw.crossTrackError)
+    crossTrackError: nodeValue(raw.crossTrackError),
+    // Only ever present for the api source -- undefined for the other
+    // three, which have no config toggle or server-level precondition.
+    enabled: nodeValue(raw.enabled),
+    serverApiOnlyOk: nodeValue(raw.serverApiOnlyOk)
   }
 }
 
@@ -216,6 +222,19 @@ function renderCard (id) {
   card.classList.toggle('is-active', isActive)
   document.getElementById(`tag-${id}`).classList.toggle('hidden', !isActive)
 
+  if (id === API_SOURCE_ID) {
+    const warnEl = document.getElementById(`warn-${id}`)
+    if (src.enabled === false) {
+      warnEl.textContent = 'Deaktiviert -- enableManualApiSource ist in der Plugin-Konfiguration aus.'
+      warnEl.classList.remove('hidden')
+    } else if (src.enabled === true && src.serverApiOnlyOk === false) {
+      warnEl.textContent = '⚠ Voraussetzung fehlt: "courseApi": { "apiOnly": true } ist nicht in der Signal-K-settings.json gesetzt.'
+      warnEl.classList.remove('hidden')
+    } else {
+      warnEl.classList.add('hidden')
+    }
+  }
+
   const availEl = document.getElementById(`avail-${id}`)
   if (src.available) {
     availEl.textContent = 'LIVE'
@@ -243,7 +262,7 @@ function renderCard (id) {
   document.getElementById(`age-${id}`).textContent = formatAge(src.ageSeconds)
 
   const btn = document.getElementById(`select-${id}`)
-  btn.disabled = state.authRequired
+  btn.disabled = state.authRequired || src.enabled === false
   btn.textContent = isActive ? 'Aktiv' : 'Auswählen'
   btn.classList.toggle('is-active', isActive)
 }

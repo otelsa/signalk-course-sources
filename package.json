@@ -1,6 +1,6 @@
 {
   "name": "signalk-course-sources",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Owns and republishes the boat's active route (Orca/Axiom/AvNav/Manual API) into navigation.course.*, with a mobile dashboard to view all four side by side and pick which one is active. Never auto-switches on missing/stale data.",
   "main": "index.js",
   "scripts": {

@@ -16,7 +16,13 @@ its XTE/NMEA output -- it no longer knows any of the four sources exist.
 > not plugin config) and is easy to forget on a reinstall or a fresh
 > instance -- without it, the fourth source silently misbehaves (see "Why
 > this plugin is the only writer" below for what goes wrong). The other
-> three sources work fine either way.
+> three sources work fine either way. This plugin cannot set that server
+> setting for you (no documented API for it) -- but it also **won't offer
+> the source at all** unless you explicitly turn on its own
+> `enableManualApiSource` config option (off by default), and once you do,
+> its dashboard card shows whether the server-side precondition is
+> currently met, so a missing setting shows up as a visible warning instead
+> of a silently broken source.
 
 ## Why this plugin is the only writer of `navigation.course.*`
 
@@ -131,6 +137,27 @@ finishes -- it self-corrects on its own within a cycle or two, the same
 "void once, republish once real data reappears" behavior as any other
 source recovering from a stale reading.
 
+### Turning it on: `enableManualApiSource`, and its own precondition display
+
+Off by default. With it off, the source is not just hidden -- `available`
+stays `false` regardless of whether a real destination exists server-side,
+and `POST /select`/a persisted selection pointing at `"api"` is rejected
+(falls back to `"orca"`, the same as any other invalid value). Two config
+switches genuinely have to agree for this source to work at all
+(`enableManualApiSource` here, `courseApi.apiOnly` on the server) -- rather
+than make this plugin guess at or silently rewrite a setting in a file it
+doesn't own, its dashboard shows both pieces of state directly:
+
+- `navigation.courseSources.api.enabled` -- this plugin's own config toggle
+- `navigation.courseSources.api.serverApiOnlyOk` -- whether the server-side
+  precondition is currently met
+
+The webapp turns a mismatch (`enabled: true`, `serverApiOnlyOk: false`)
+into a visible warning on the "Manual (API)" card instead of a source that
+just quietly never becomes available with no explanation why. The plugin's
+own status line carries the same warning for anyone only watching the
+admin plugin list.
+
 ## Signal K paths published
 
 - `navigation.course.previousPoint` / `navigation.course.nextPoint` --
@@ -148,11 +175,13 @@ source recovering from a stale reading.
 - `navigation.courseSources.mode` -- mirrors `signalk-st4000-control`'s
   control mode (`route`/`magnetic`/`gps`), informational only; the selected
   course source only drives the autopilot while this is `route`
-- `navigation.courseSources.<orca|axiom|avnav>.available` /
+- `navigation.courseSources.<orca|axiom|avnav|api>.available` /
   `.ageSeconds` (published even when stale, so a quiet source shows
   "last seen 3 days ago" instead of going blank) / `.routeName` /
   `.previousPoint` / `.nextPoint` / `.distance` (m) / `.bearingTrue` (rad) /
   `.bearingMagnetic` (rad) / `.crossTrackError` (m)
+- `navigation.courseSources.api.enabled` / `.serverApiOnlyOk` -- the two
+  preconditions for the "Manual (API)" source, see above
 
 All of the above except the actual `POST /select` are plain vessel-data
 paths -- readable via

@@ -129,12 +129,19 @@ module.exports = function (app) {
         title: 'AvNav $source match (regex)',
         description: 'Keep identical to signalk-st4000-control\'s own setting of the same name.',
         default: DEFAULT_MATCH.avnav
+      },
+      enableManualApiSource: {
+        type: 'boolean',
+        title: 'Enable "Manual (API)" as a selectable course source',
+        description: 'Also requires "courseApi": { "apiOnly": true } in the Signal K server\'s own settings.json (not this plugin\'s config -- a server-level setting this plugin cannot set for you). The dashboard shows whether that precondition is currently met. Off by default: without both switched on together, the source would either not exist here or silently misbehave (see the README\'s "Manual (API)" section).',
+        default: false
       }
     }
   }
 
   let timer = null
   let compiledMatch = null
+  let activeOptions = null
   let controlState = { selected: 'orca', updatedAt: 0 }
   let courseRoutePublished = false
 
@@ -145,8 +152,10 @@ module.exports = function (app) {
 
     router.post('/select', (req, res) => {
       const body = req.body || {}
-      if (!['orca', 'axiom', 'avnav', API_SOURCE_ID, 'none'].includes(body.source)) {
-        res.status(400).json({ error: 'source must be one of orca, axiom, avnav, api, none' })
+      const opts = activeOptions || normalizeOptions({})
+      const valid = [...validSourceIds(opts), 'none']
+      if (!valid.includes(body.source)) {
+        res.status(400).json({ error: `source must be one of ${valid.join(', ')}` })
         return
       }
       saveControlState({ selected: body.source, updatedAt: Date.now() })
@@ -161,8 +170,9 @@ module.exports = function (app) {
   plugin.start = function (options) {
     plugin.stop()
     const opts = normalizeOptions(options)
+    activeOptions = opts
     compiledMatch = opts.match
-    controlState = loadControlState()
+    controlState = loadControlState(opts)
     // Fails safe across restarts: we don't actually know whether
     // navigation.course.previousPoint/nextPoint in the running server still
     // holds a route this same plugin published before a restart (config
@@ -174,7 +184,9 @@ module.exports = function (app) {
     courseRoutePublished = true
     timer = setInterval(() => publish(opts), opts.updateIntervalMs)
     publish(opts)
-    app.setPluginStatus('Watching Orca / Axiom / AvNav route sources')
+    app.setPluginStatus(opts.enableManualApiSource
+      ? 'Watching Orca / Axiom / AvNav / Manual (API) route sources'
+      : 'Watching Orca / Axiom / AvNav route sources')
   }
 
   plugin.stop = function () {
@@ -183,6 +195,7 @@ module.exports = function (app) {
       timer = null
     }
     cachedApiSourceData = null
+    activeOptions = null
     app.setPluginStatus('Stopped')
   }
 
@@ -200,40 +213,49 @@ module.exports = function (app) {
   // owning navigation.course.*. Only used once; after that this plugin's
   // own file is authoritative and st4000-control's routeSource (if still
   // present from before its own reduction) is ignored.
-  function migrateFromSt4000Control () {
+  function migrateFromSt4000Control (opts) {
     const ownDir = typeof app.getDataDirPath === 'function' ? app.getDataDirPath() : null
     if (!ownDir) {
-      return sanitizeState({})
+      return sanitizeState({}, opts)
     }
     try {
       const legacyPath = path.join(path.dirname(ownDir), 'signalk-st4000-control', 'control-state.json')
       const raw = JSON.parse(fs.readFileSync(legacyPath, 'utf8'))
       if (raw && typeof raw.routeSource === 'string') {
-        return sanitizeState({ selected: raw.routeSource, updatedAt: Date.now() })
+        return sanitizeState({ selected: raw.routeSource, updatedAt: Date.now() }, opts)
       }
     } catch (err) {
       // No legacy file (fresh install), or unreadable -- fall through to default.
     }
-    return sanitizeState({})
+    return sanitizeState({}, opts)
   }
 
-  function loadControlState () {
+  function loadControlState (opts) {
     const filePath = controlStateFilePath()
     if (filePath) {
       try {
         const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-        return sanitizeState(raw)
+        return sanitizeState(raw, opts)
       } catch (err) {
         // No own state file yet -- fall through to one-time migration below.
       }
     }
-    const initial = migrateFromSt4000Control()
+    const initial = migrateFromSt4000Control(opts)
     saveControlStateToDisk(initial)
     return initial
   }
 
-  function sanitizeState (input) {
-    const selected = input && ['orca', 'axiom', 'avnav', API_SOURCE_ID, 'none'].includes(input.selected)
+  // Which source ids POST /select (and a persisted/migrated selection) may
+  // currently resolve to -- 'api' only counts while its own config toggle
+  // is on, so disabling it also makes a previously-persisted "api"
+  // selection fall back to the same 'orca' default as any other invalid
+  // value, rather than silently keeping a now-disabled source selected.
+  function validSourceIds (opts) {
+    return opts.enableManualApiSource ? SOURCE_ORDER : SOURCE_ORDER.filter(id => id !== API_SOURCE_ID)
+  }
+
+  function sanitizeState (input, opts) {
+    const selected = input && [...validSourceIds(opts || {}), 'none'].includes(input.selected)
       ? input.selected
       : 'orca'
     const updatedAt = Number(input && input.updatedAt)
@@ -264,12 +286,14 @@ module.exports = function (app) {
       maxAgeSeconds: 10,
       routeSourceOrcaMatch: DEFAULT_MATCH.orca,
       routeSourceAxiomMatch: DEFAULT_MATCH.axiom,
-      routeSourceAvnavMatch: DEFAULT_MATCH.avnav
+      routeSourceAvnavMatch: DEFAULT_MATCH.avnav,
+      enableManualApiSource: false
     }, options || {})
 
     return {
       updateIntervalMs: clamp(Number(opts.updateIntervalMs), 250, 10000, 1000),
       maxAgeSeconds: clamp(Number(opts.maxAgeSeconds), 1, 120, 10),
+      enableManualApiSource: opts.enableManualApiSource === true,
       match: {
         orca: compileMatch(opts.routeSourceOrcaMatch, DEFAULT_MATCH.orca),
         axiom: compileMatch(opts.routeSourceAxiomMatch, DEFAULT_MATCH.axiom),
@@ -301,12 +325,16 @@ module.exports = function (app) {
     // getCourse() only ever changes via an explicit human/API action, so
     // being one publish cycle (a second, by default) behind has no
     // meaningful cost here, unlike a genuinely time-sensitive live feed.
-    refreshApiSourceData(position, variation)
+    if (opts.enableManualApiSource) {
+      refreshApiSourceData(position, variation)
+    } else {
+      cachedApiSourceData = null
+    }
 
     const sourceData = {}
     for (const id of SOURCE_ORDER) {
       sourceData[id] = id === API_SOURCE_ID
-        ? cachedApiSourceData
+        ? (opts.enableManualApiSource ? cachedApiSourceData : null)
         : getSourceData(id, opts, position, variation)
     }
 
@@ -340,7 +368,7 @@ module.exports = function (app) {
     for (const id of SOURCE_ORDER) {
       const data = sourceData[id]
       if (data && data.available) availableCount += 1
-      pushSourceValues(id, data, values, meta)
+      pushSourceValues(id, data, values, meta, opts)
     }
 
     app.handleMessage(plugin.id, {
@@ -355,7 +383,10 @@ module.exports = function (app) {
 
     publishSelectedRoute(sourceData[controlState.selected])
 
-    app.setPluginStatus(`${availableCount}/${SOURCE_ORDER.length} sources live; selected: ${controlState.selected}`)
+    const apiOnlyWarning = opts.enableManualApiSource && !isServerApiOnlyEnabled()
+      ? ' -- WARNING: courseApi.apiOnly is not set in settings.json, Manual (API) will misbehave'
+      : ''
+    app.setPluginStatus(`${availableCount}/${SOURCE_ORDER.length} sources live; selected: ${controlState.selected}${apiOnlyWarning}`)
   }
 
   // The single writer of navigation.course.previousPoint/nextPoint (see
@@ -415,9 +446,26 @@ module.exports = function (app) {
     })
   }
 
-  function pushSourceValues (id, data, values, meta) {
+  function pushSourceValues (id, data, values, meta, opts) {
     const base = `navigation.courseSources.${id}`
     const label = SOURCE_DEFS[id].label
+
+    // Shown regardless of whether there's currently a destination, so the
+    // dashboard can always explain *why* Manual (API) might be unavailable
+    // -- disabled by config, missing the required server-level setting, or
+    // genuinely just no destination set right now -- rather than a single
+    // undifferentiated "unavailable" shared with the other three sources.
+    if (id === API_SOURCE_ID) {
+      const enabled = !!(opts && opts.enableManualApiSource)
+      values.push(
+        { path: `${base}.enabled`, value: enabled },
+        { path: `${base}.serverApiOnlyOk`, value: isServerApiOnlyEnabled() }
+      )
+      meta.push(
+        { path: `${base}.enabled`, value: { description: 'Whether this plugin\'s own enableManualApiSource config option is on. Off by default -- see the README.' } },
+        { path: `${base}.serverApiOnlyOk`, value: { description: 'Whether the Signal K server itself has "courseApi": { "apiOnly": true } set in settings.json -- a precondition for this source that this plugin cannot set for you.' } }
+      )
+    }
 
     if (!data) {
       values.push(
@@ -601,6 +649,17 @@ module.exports = function (app) {
   // point for activateRoute()) -- no latching of our own needed here, only
   // AvNav-style sources without their own previousPoint need that.
   let cachedApiSourceData = null
+
+  // Read-only precondition check, not something this plugin can set on the
+  // human's behalf -- courseApi.apiOnly lives in the server's own
+  // settings.json, a different file this plugin has no documented API to
+  // write to. app.config.settings is the same live, in-memory settings
+  // object other plugins in this project already read (and, for their own
+  // priorityOverrides, write) -- reading one more key off it needs nothing
+  // new.
+  function isServerApiOnlyEnabled () {
+    return !!(app.config && app.config.settings && app.config.settings.courseApi && app.config.settings.courseApi.apiOnly === true)
+  }
 
   // Fire-and-forget: refreshes cachedApiSourceData for the *next* publish()
   // cycle. Never awaited by publish() itself -- see its own comment for why
