@@ -51,17 +51,21 @@ module.exports = function (app) {
   }
 
   // The Signal K core server's own Course API (setDestination/activateRoute,
-  // e.g. Freeboard-SK's "click chart to navigate" or "activate route")
-  // writes navigation.course.nextPoint/previousPoint directly, tagged with
-  // this fixed, stable $source -- not a per-boat device identifier like the
-  // other three, so it is never user-configurable the way
-  // routeSourceOrcaMatch etc. are. Requires the server's own
-  // courseApi.apiOnly setting to be true; otherwise the core also
-  // auto-claims from Orca/Axiom's raw NMEA broadcasts and re-publishes
-  // using *their* $source instead of this one, making the two
-  // indistinguishable.
+  // e.g. Freeboard-SK's "click chart to navigate" or "activate route") does
+  // NOT live in the same v1 delta/full-data-model the other three sources
+  // (and this plugin's own republish) read via app.getSelfPath() --
+  // handleMessage(..., SKVersion.v2) deliberately keeps it in a separate v2
+  // representation, invisible to getSelfPath()/selectedNode() regardless of
+  // $source matching (confirmed against the actual server: a real
+  // setDestination() call landed in GET .../v2/api/.../navigation/course
+  // but never touched navigation.course.nextPoint on the v1 side at all).
+  // So this source alone reads app.getCourse() directly (see
+  // getApiSourceData) instead of a coursePaths/match regex like the other
+  // three. Requires the server's own courseApi.apiOnly setting to be true;
+  // otherwise the core module ALSO auto-claims from Orca/Axiom's raw NMEA
+  // broadcasts, which is a different, unrelated concern from this v1/v2
+  // split but still worth keeping on.
   const API_SOURCE_ID = 'api'
-  const API_SOURCE_MATCH = /^courseApi$/
 
   const SOURCE_ORDER = ['orca', 'axiom', 'avnav', API_SOURCE_ID]
 
@@ -83,17 +87,11 @@ module.exports = function (app) {
       coursePaths: ['navigation.courseRhumbline', 'navigation.courseGreatCircle', 'navigation.course'],
       allowCalculatedXte: true
     },
-    // A one-shot PUT (a single chart click) never gets a heartbeat the way
-    // a continuously-broadcasting NMEA source does -- the core server only
-    // republishes navigation.course.* when the destination actually
-    // changes, not on a timer. neverStale means this source counts as
-    // available for as long as it holds a valid position at all, not just
-    // within maxAgeSeconds of being set -- see getSourceData().
+    // No coursePaths/allowCalculatedXte/neverStale -- this source does not
+    // go through getSourceData()'s regex-matched coursePaths scan at all,
+    // see getApiSourceData() and API_SOURCE_ID's own comment above for why.
     [API_SOURCE_ID]: {
-      label: 'Manual (API)',
-      coursePaths: ['navigation.course'],
-      allowCalculatedXte: true,
-      neverStale: true
+      label: 'Manual (API)'
     }
   }
 
@@ -184,6 +182,7 @@ module.exports = function (app) {
       clearInterval(timer)
       timer = null
     }
+    cachedApiSourceData = null
     app.setPluginStatus('Stopped')
   }
 
@@ -274,8 +273,7 @@ module.exports = function (app) {
       match: {
         orca: compileMatch(opts.routeSourceOrcaMatch, DEFAULT_MATCH.orca),
         axiom: compileMatch(opts.routeSourceAxiomMatch, DEFAULT_MATCH.axiom),
-        avnav: compileMatch(opts.routeSourceAvnavMatch, DEFAULT_MATCH.avnav),
-        [API_SOURCE_ID]: API_SOURCE_MATCH
+        avnav: compileMatch(opts.routeSourceAvnavMatch, DEFAULT_MATCH.avnav)
       }
     }
   }
@@ -294,9 +292,22 @@ module.exports = function (app) {
     const variation = getFreshNumber(app.getSelfPath('navigation.magneticVariation'), opts.maxAgeSeconds)
     const modeNode = app.getSelfPath('navigation.autopilot.st4000Control.xte.mode')
 
+    // app.getCourse() is async; the rest of this plugin (including every
+    // other source) is synchronous end-to-end, and turning publish() itself
+    // async would mean plugin.start()'s first publish() no longer finishes
+    // before start() returns -- a real behavioral change, not just a test
+    // inconvenience. Instead, kick off a background refresh every cycle and
+    // read whatever the previous cycle's refresh already resolved --
+    // getCourse() only ever changes via an explicit human/API action, so
+    // being one publish cycle (a second, by default) behind has no
+    // meaningful cost here, unlike a genuinely time-sensitive live feed.
+    refreshApiSourceData(position, variation)
+
     const sourceData = {}
     for (const id of SOURCE_ORDER) {
-      sourceData[id] = getSourceData(id, opts, position, variation)
+      sourceData[id] = id === API_SOURCE_ID
+        ? cachedApiSourceData
+        : getSourceData(id, opts, position, variation)
     }
 
     const values = [
@@ -476,20 +487,13 @@ module.exports = function (app) {
         stale = { coursePath, xteNode, nextPosNode }
       }
       if (!fresh) {
-        // neverStale sources (the API source) never get re-timestamped by
-        // a heartbeat the way a continuously-broadcasting NMEA source
-        // does -- the core server only republishes navigation.course.*
-        // when the destination actually changes. Age is irrelevant to
-        // whether such a source is still "available"; only whether it
-        // holds a value at all.
-        const okAge = (node) => sourceConfig.neverStale || isFresh(node, opts.maxAgeSeconds)
-        const freshXte = xteNode && okAge(xteNode) ? xteNode : null
+        const freshXte = xteNode && isFresh(xteNode, opts.maxAgeSeconds) ? xteNode : null
         // A fresh-but-corrupt position (finite, but out of lat/lon range)
         // must not count as "available" -- toLatLon() would already null
         // it out of the returned nextPosition either way, but without this
         // check the source would still be reported available with no
         // usable position at all.
-        const freshNextPos = nextPosNode && okAge(nextPosNode) && toLatLon(nextPosNode.value) ? nextPosNode : null
+        const freshNextPos = nextPosNode && isFresh(nextPosNode, opts.maxAgeSeconds) && toLatLon(nextPosNode.value) ? nextPosNode : null
         if (freshXte || freshNextPos) {
           fresh = { coursePath, xteNode: freshXte, nextPosNode: freshNextPos }
         }
@@ -584,6 +588,68 @@ module.exports = function (app) {
       bearingTrue,
       bearingMagnetic,
       crossTrackError: isFiniteNumber(crossTrackError) ? crossTrackError : calculatedXte
+    }
+  }
+
+  // The Manual (API) source: reads app.getCourse() directly rather than
+  // going through getSourceData()'s coursePaths/$source-match scan -- see
+  // API_SOURCE_ID's own comment for why that path can never see this data.
+  // No coursePath/$source concept applies here at all: getCourse() is a
+  // single snapshot of the core server's own course state, not a per-source
+  // tagged delta. previousPoint always comes fully formed from the core
+  // (VesselPosition for a plain setDestination() click, a real named route
+  // point for activateRoute()) -- no latching of our own needed here, only
+  // AvNav-style sources without their own previousPoint need that.
+  let cachedApiSourceData = null
+
+  // Fire-and-forget: refreshes cachedApiSourceData for the *next* publish()
+  // cycle. Never awaited by publish() itself -- see its own comment for why
+  // (app.getCourse() is the only async call in this whole plugin, and nothing
+  // here is time-sensitive enough to justify making every cycle wait on it).
+  function refreshApiSourceData (position, variation) {
+    if (typeof app.getCourse !== 'function') {
+      cachedApiSourceData = null
+      return
+    }
+    app.getCourse()
+      .then(course => {
+        cachedApiSourceData = buildApiSourceData(course, position, variation)
+      })
+      .catch(err => {
+        app.error(`Failed to read the Course API's own state for the Manual (API) source: ${err.message}`)
+        cachedApiSourceData = null
+      })
+  }
+
+  function buildApiSourceData (course, position, variation) {
+    const nextPosition = course && course.nextPoint ? toLatLon(course.nextPoint.position) : undefined
+    if (!nextPosition) {
+      return null
+    }
+    const previousPosition = course.previousPoint ? toLatLon(course.previousPoint.position) : undefined
+    const previousPositionIsVesselStart = !!(course.previousPoint && course.previousPoint.type === 'VesselPosition')
+
+    const distance = position ? geolib.getDistance(position, nextPosition, 0.0001) : undefined
+    const bearingTrue = position ? initialBearing(position, nextPosition) : undefined
+    const bearingMagnetic = isFiniteNumber(bearingTrue) && isFiniteNumber(variation)
+      ? normalizeRadians(bearingTrue - variation)
+      : undefined
+    const crossTrackError = calculateCrossTrackErrorFrom(previousPosition, nextPosition, position)
+    const ageSeconds = course.startTime ? (Date.now() - Date.parse(course.startTime)) / 1000 : undefined
+
+    return {
+      available: true,
+      ageSeconds,
+      routeName: (course.activeRoute && course.activeRoute.name) || SOURCE_DEFS[API_SOURCE_ID].label,
+      nextPointName: course.nextPoint.name || sequentialWaypointId(nextPosition),
+      previousPointName: (course.previousPoint && course.previousPoint.name) || sequentialWaypointId(previousPosition),
+      previousPosition,
+      previousPositionIsVesselStart,
+      nextPosition,
+      distance,
+      bearingTrue,
+      bearingMagnetic,
+      crossTrackError
     }
   }
 

@@ -16,6 +16,8 @@ function createMockApp () {
   const messages = []
   const statusLog = []
   const errors = []
+  let courseValue = null
+  let courseError = null
   // Nested one level below its own unique temp root (mirroring the real
   // ~/.signalk/plugin-config-data/<plugin-id>/ layout) rather than being a
   // direct child of os.tmpdir() -- migrateFromSt4000Control() computes the
@@ -43,6 +45,12 @@ function createMockApp () {
     },
     getDataDirPath () {
       return dataDir
+    },
+    // The Manual (API) source reads this directly, not navigation.course.*
+    // via getSelfPath -- see API_SOURCE_ID's comment in index.js for why
+    // those are two disconnected representations on a real server.
+    getCourse () {
+      return courseError ? Promise.reject(courseError) : Promise.resolve(courseValue)
     },
     // Test-only helpers, not part of the real Signal K app interface.
     _setPath (p, value, ageSeconds) {
@@ -80,6 +88,13 @@ function createMockApp () {
       existing.values = existing.values || {}
       existing.values[sourceKey] = { value, $source: sourceKey }
       store.set(p, existing)
+    },
+    _setCourse (course) {
+      courseValue = course
+      courseError = null
+    },
+    _setCourseError (err) {
+      courseError = err
     },
     _messages: messages,
     _statusLog: statusLog,
@@ -161,11 +176,27 @@ function setupAvnav (app, fields, ageSeconds) {
   setupSourceFields(app, 'navigation.courseRhumbline', AVNAV_SOURCE, fields, ageSeconds)
 }
 
-// The core server's own Course API (setDestination/activateRoute) writes
-// navigation.course.* directly, tagged with this fixed $source.
-const API_SOURCE = 'courseApi'
-function setupApi (app, fields, ageSeconds) {
-  setupSourceFields(app, 'navigation.course', API_SOURCE, fields, ageSeconds)
+// The core server's own Course API (setDestination/activateRoute) --
+// app._setCourse() feeds app.getCourse() directly (see index.js's
+// API_SOURCE_ID comment for why this is a completely separate mechanism
+// from every other source's navigation.course.* + $source reading).
+function apiDestination (nextPosition, previousPosition) {
+  return {
+    startTime: new Date().toISOString(),
+    targetArrivalTime: null,
+    arrivalCircle: 100,
+    activeRoute: null,
+    nextPoint: { position: nextPosition, type: 'Location', name: null },
+    previousPoint: previousPosition ? { position: previousPosition, type: 'VesselPosition', name: 'VP' } : null
+  }
+}
+
+// refreshApiSourceData() is fire-and-forget (see index.js) -- its
+// app.getCourse().then(...) needs a couple of microtask turns to actually
+// update cachedApiSourceData before the *next* publish() cycle reads it.
+async function flushApiSourceRefresh () {
+  await Promise.resolve()
+  await Promise.resolve()
 }
 
 function setupOwnVessel (app, position, variation) {
@@ -670,53 +701,87 @@ test('bearingMagnetic falls back to bearingTrue - variation when the source prov
 
 // --- The fourth source: the core server's own Course API ------------------
 
-test('the api source reads navigation.course.* filtered by $source === courseApi', () => {
+test('the api source reads app.getCourse() directly, not navigation.course.* via getSelfPath', async () => {
   const app = createMockApp()
   setupOwnVessel(app)
-  setupApi(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
+  app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
+  const plugin = buildPluginWithApp(app)
+  const tick = startPluginCapturingTick(plugin, {})
+  await flushApiSourceRefresh()
+  tick() // the cache refreshed during the first cycle is read on the second
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), true)
+  assert.deepEqual(latestMessageValue(app, 'navigation.courseSources.api.nextPoint').position, { latitude: 54.44, longitude: 16.39 })
+
+  plugin.stop()
+})
+
+test('the api source reports unavailable when getCourse() has no destination set', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  app._setCourse({ startTime: null, targetArrivalTime: null, arrivalCircle: 0, activeRoute: null, nextPoint: null, previousPoint: null })
   const plugin = buildPluginWithApp(app)
   plugin.start({})
 
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), true)
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false)
 
   plugin.stop()
 })
 
-test('the api source ignores this plugin\'s own re-published output at the same path (no feedback loop)', () => {
+test('a getCourse() failure is logged and leaves the api source unavailable, not thrown', async () => {
   const app = createMockApp()
   setupOwnVessel(app)
-  setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 }, previousPosition: { latitude: 54.43, longitude: 16.38 } })
+  app._setCourseError(new Error('boom'))
   const plugin = buildPluginWithApp(app)
-  plugin.start({}) // orca selected by default -- republishes navigation.course.nextPoint with $source: signalk-course-sources
+  const tick = startPluginCapturingTick(plugin, {})
+  await flushApiSourceRefresh()
 
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false,
-    'this plugin\'s own re-published navigation.course.nextPoint must not be picked up as the api source')
+  assert.doesNotThrow(() => tick())
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false)
+  assert.ok(app._errors.some(e => e.includes("Failed to read the Course API's own state")))
 
   plugin.stop()
 })
 
-test('the api source stays available well past maxAgeSeconds -- a one-shot PUT never gets a heartbeat', () => {
+test('the api source works fine with no app.getCourse at all -- an older signalk-server', () => {
+  const app = createMockApp()
+  delete app.getCourse
+  setupOwnVessel(app)
+  const plugin = buildPluginWithApp(app)
+
+  assert.doesNotThrow(() => plugin.start({}))
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false)
+
+  plugin.stop()
+})
+
+test('ageSeconds for the api source reflects the destination\'s own startTime, however long ago it was set', async () => {
   const app = createMockApp()
   setupOwnVessel(app)
-  setupApi(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }, 999) // long past maxAgeSeconds
+  const course = apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 })
+  course.startTime = new Date(Date.now() - 999000).toISOString() // ~999s ago
+  app._setCourse(course)
   const plugin = buildPluginWithApp(app)
-  plugin.start({ maxAgeSeconds: 10 })
+  const tick = startPluginCapturingTick(plugin, {})
+  await flushApiSourceRefresh()
+  tick()
 
   assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), true,
-    'neverStale: age must not make an unchanged API destination look unavailable')
-  assert.ok(latestMessageValue(app, 'navigation.courseSources.api.ageSeconds') > 900,
-    'age is still reported for information, just not used to decide availability')
+    'age must never make an api destination look unavailable -- it only changes via an explicit new API call')
+  assert.ok(latestMessageValue(app, 'navigation.courseSources.api.ageSeconds') > 900)
 
   plugin.stop()
 })
 
-test('the api source can be selected and becomes the published route, same as any other source', () => {
+test('the api source can be selected and becomes the published route, same as any other source', async () => {
   const app = createMockApp()
   setupOwnVessel(app, { latitude: 54.43, longitude: 16.38 })
-  setupApi(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
+  app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
   const plugin = buildPluginWithApp(app)
   const routes = registerSelectRoutes(plugin)
   const tick = startPluginCapturingTick(plugin, {})
+  await flushApiSourceRefresh()
+  tick()
 
   const res = routes.post({ source: 'api' })
   assert.equal(res.statusCode, 200)
@@ -728,15 +793,14 @@ test('the api source can be selected and becomes the published route, same as an
   plugin.stop()
 })
 
-test('a calculated XTE is offered for the api source too, same as Axiom/AvNav', () => {
+test('a calculated XTE is offered for the api source too, same as Axiom/AvNav', async () => {
   const app = createMockApp()
   setupOwnVessel(app, { latitude: 54.435, longitude: 16.38 }) // off the direct line
-  setupApi(app, {
-    nextPosition: { latitude: 54.44, longitude: 16.39 },
-    previousPosition: { latitude: 54.43, longitude: 16.38 }
-  }) // no crossTrackError field of its own
+  app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
   const plugin = buildPluginWithApp(app)
-  plugin.start({})
+  const tick = startPluginCapturingTick(plugin, {})
+  await flushApiSourceRefresh()
+  tick()
 
   assert.ok(Number.isFinite(latestMessageValue(app, 'navigation.courseSources.api.crossTrackError')))
 

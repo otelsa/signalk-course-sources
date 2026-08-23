@@ -29,19 +29,26 @@ data dir, survives Signal K restarts), and `priorities.json`'s
 `priorityOverrides` for `navigation.course.previousPoint`/`nextPoint` points
 here.
 
-**A previously undocumented fourth potential writer**: `signalk-server`
-itself ships a built-in Course API module (`api/course`) that, unless
-`courseApi.apiOnly` is set to `true` in `settings.json`, independently
-watches `navigation.courseRhumbline`/`courseGreatCircle` from
-NMEA0183/NMEA2000-tagged sources and can write its own guess to
-`navigation.course.nextPoint`/`previousPoint` -- completely unaware of this
-plugin's own selection. Priority-pinning already made this harmless (an
-unconfigured source never outranks a configured one), but it was still a
-real, silent competitor for the same paths. This install now runs with
-`courseApi.apiOnly: true`, so the core module only ever changes state via an
-explicit `setDestination()`/`activateRoute()` API call (see "Manual (API)"
-below) -- never by auto-claiming from the same raw NMEA sources this plugin
-already reads more carefully.
+**A previously undocumented fourth potential decision-maker, though not
+actually a v1 priority race**: `signalk-server` itself ships a built-in
+Course API module (`api/course`) that, unless `courseApi.apiOnly` is set to
+`true` in `settings.json`, independently watches
+`navigation.courseRhumbline`/`courseGreatCircle` from NMEA0183/NMEA2000-
+tagged sources and decides its own "current destination" from them --
+completely unaware of this plugin's own selection. This does *not* compete
+with this plugin's writes via `priorities.json` the way Orca vs. Axiom vs.
+AvNav did, though: the core module always publishes
+`navigation.course.nextPoint`/`previousPoint` with `SKVersion: v2`, a
+representation `app.getSelfPath()` (and therefore this plugin's own reads,
+and the priority pin) never sees at all -- see "Manual (API)" below for how
+that was actually confirmed, the hard way. So `courseApi.apiOnly: true`
+isn't protecting a priority race that was never there; it's making sure the
+core module's *own* separate "what's the current destination" state (which
+`app.getCourse()`/the "Manual (API)" source and any other v2-native
+consumer like `course-provider` reads) only ever reflects a genuine,
+explicit `setDestination()`/`activateRoute()` call, not an auto-detected
+guess from the same raw NMEA sources this plugin already arbitrates more
+carefully.
 
 ## Selection safety
 
@@ -77,32 +84,52 @@ four sources' latches don't clobber each other on the dashboard.
 
 Any Signal K v2 Course API client -- in practice, Freeboard-SK's "click the
 chart to navigate" or "activate route" -- calls the core server's
-`setDestination()`/`activateRoute()`, which writes
-`navigation.course.nextPoint`/`previousPoint` directly, tagged with the
-fixed `$source: "courseApi"`. Unlike the other three, this match
-(`API_SOURCE_MATCH`) is a hardcoded constant, not a per-boat configurable
-regex -- `courseApi` is a stable Signal K server identifier, not a device
-identifier that varies by installation. Requires `courseApi.apiOnly: true`
-(see above); otherwise the core module's own auto-claimed-from-NMEA
-republishes would sometimes carry the *external device's* `$source`
-instead of `courseApi`, making "a human explicitly set a destination via an
-API client" indistinguishable from "the core server echoed Orca again".
+`setDestination()`/`activateRoute()`. **This does not land in
+`navigation.course.nextPoint`/`previousPoint` on the v1 side at all** --
+confirmed against the actual running server, not assumed: a real
+`setDestination()` call showed up immediately at
+`GET /signalk/v2/api/vessels/self/navigation/course`, but
+`app.getSelfPath('navigation.course.nextPoint')` kept returning this
+plugin's own last-published (`null`) value, unchanged, indefinitely.
+`handleMessage(..., SKVersion.v2)` deliberately keeps v2 Course API state in
+a separate representation from the v1 delta/full-data-model that
+`getSelfPath()`/`selectedNode()` -- and therefore the other three sources'
+own `$source` matching -- reads from. An earlier version of this source
+tried to match `$source: "courseApi"` via the same `coursePaths`/regex
+mechanism as the other three; that could never have worked, regardless of
+the regex, because the v1 view it reads from never receives this data at
+all.
+
+So this is the one source that calls `app.getCourse()` directly (the
+official method for exactly this) instead of going through
+`getSourceData()`. Requires `courseApi.apiOnly: true` (see above) for a
+different reason than the v1/v2 split: without it, the core module also
+auto-claims destinations from Orca/Axiom's raw NMEA broadcasts, which would
+show up here as "Manual (API)" despite no human having used an API client
+at all.
 
 **Never goes stale.** A chart click is a one-shot PUT, not a continuously
-broadcasting NMEA sentence -- the core server only republishes
-`navigation.course.*` when the destination actually *changes*, so there is
-no heartbeat to compare against `maxAgeSeconds`. `SOURCE_DEFS.api.neverStale`
-makes this source count as available for as long as it holds a valid
-position at all, however long ago it was set; `ageSeconds` is still shown
-on the dashboard for information, it just doesn't gate availability the way
-it does for the other three.
+broadcasting NMEA sentence -- `getCourse()`'s state only changes when the
+destination actually *changes*, there is no heartbeat to compare against
+`maxAgeSeconds` the way the other three sources' freshness check needs.
+This source is available for as long as `getCourse()` holds a destination,
+however long ago it was set; `ageSeconds` (derived from the destination's
+own `startTime`) is still shown on the dashboard for information.
 
-Since `signalk-course-sources` republishes its own selection back onto
-`navigation.course.nextPoint`/`previousPoint` tagged with its own plugin id
-(`signalk-course-sources`, not `courseApi`), selecting "Manual (API)" and
-having this plugin echo it back can never be mistaken for a fresh human
-action -- the `$source` match only ever picks up genuine `courseApi`-tagged
-writes.
+**Refreshed once per publish cycle, not read live.** `app.getCourse()` is
+async; the rest of this plugin is synchronous end-to-end, and making
+`publish()` itself async would mean `plugin.start()`'s first publish no
+longer finishes before `start()` returns -- a real behavioral change to the
+plugin lifecycle, not just an implementation detail. Instead, a background
+refresh kicked off at the start of every `publish()` call updates a cached
+value that the *next* cycle reads -- at most one `updateIntervalMs` (a
+second, by default) behind, which does not matter for a source that only
+changes on an explicit human action anyway. One consequence worth knowing:
+right after a Signal K restart, this source can briefly show unavailable
+for a few seconds while the core module's own async restore-from-disk
+finishes -- it self-corrects on its own within a cycle or two, the same
+"void once, republish once real data reappears" behavior as any other
+source recovering from a stale reading.
 
 ## Signal K paths published
 
