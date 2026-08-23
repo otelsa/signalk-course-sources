@@ -10,6 +10,14 @@ Course API paths). `signalk-st4000-control` was reduced to just consuming
 those paths (plus `course-provider`'s `calcValues` computed from them) for
 its XTE/NMEA output -- it no longer knows any of the four sources exist.
 
+> **Setup requirement, not shipped by this plugin:** the "Manual (API)"
+> source needs `"courseApi": { "apiOnly": true }` in the Signal K server's
+> own `settings.json`. This lives outside this repo (server-level config,
+> not plugin config) and is easy to forget on a reinstall or a fresh
+> instance -- without it, the fourth source silently misbehaves (see "Why
+> this plugin is the only writer" below for what goes wrong). The other
+> three sources work fine either way.
+
 ## Why this plugin is the only writer of `navigation.course.*`
 
 Two independently-arbitrating plugins both writing the same
