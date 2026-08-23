@@ -161,6 +161,13 @@ function setupAvnav (app, fields, ageSeconds) {
   setupSourceFields(app, 'navigation.courseRhumbline', AVNAV_SOURCE, fields, ageSeconds)
 }
 
+// The core server's own Course API (setDestination/activateRoute) writes
+// navigation.course.* directly, tagged with this fixed $source.
+const API_SOURCE = 'courseApi'
+function setupApi (app, fields, ageSeconds) {
+  setupSourceFields(app, 'navigation.course', API_SOURCE, fields, ageSeconds)
+}
+
 function setupOwnVessel (app, position, variation) {
   app._setPath('navigation.position', position || { latitude: 54.435, longitude: 16.385 })
   if (variation !== undefined) app._setPath('navigation.magneticVariation', variation)
@@ -259,7 +266,7 @@ test('POST /select rejects an unrecognised source with 400 and does not change t
 
   const res = routes.post({ source: 'garmin' })
   assert.equal(res.statusCode, 400)
-  assert.match(res.body.error, /orca, axiom, avnav, none/)
+  assert.match(res.body.error, /orca, axiom, avnav, api, none/)
   assert.equal(routes.get().body.selected, 'orca', 'a rejected POST must not change the stored selection')
 
   plugin.stop()
@@ -657,6 +664,81 @@ test('bearingMagnetic falls back to bearingTrue - variation when the source prov
   assert.ok(Number.isFinite(bearingMagnetic))
   assert.ok(Math.abs((bearingTrue - bearingMagnetic) - 0.09) < 1e-6,
     'bearingMagnetic must be bearingTrue - variation, normalised')
+
+  plugin.stop()
+})
+
+// --- The fourth source: the core server's own Course API ------------------
+
+test('the api source reads navigation.course.* filtered by $source === courseApi', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  setupApi(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
+  const plugin = buildPluginWithApp(app)
+  plugin.start({})
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), true)
+
+  plugin.stop()
+})
+
+test('the api source ignores this plugin\'s own re-published output at the same path (no feedback loop)', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 }, previousPosition: { latitude: 54.43, longitude: 16.38 } })
+  const plugin = buildPluginWithApp(app)
+  plugin.start({}) // orca selected by default -- republishes navigation.course.nextPoint with $source: signalk-course-sources
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false,
+    'this plugin\'s own re-published navigation.course.nextPoint must not be picked up as the api source')
+
+  plugin.stop()
+})
+
+test('the api source stays available well past maxAgeSeconds -- a one-shot PUT never gets a heartbeat', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  setupApi(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }, 999) // long past maxAgeSeconds
+  const plugin = buildPluginWithApp(app)
+  plugin.start({ maxAgeSeconds: 10 })
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), true,
+    'neverStale: age must not make an unchanged API destination look unavailable')
+  assert.ok(latestMessageValue(app, 'navigation.courseSources.api.ageSeconds') > 900,
+    'age is still reported for information, just not used to decide availability')
+
+  plugin.stop()
+})
+
+test('the api source can be selected and becomes the published route, same as any other source', () => {
+  const app = createMockApp()
+  setupOwnVessel(app, { latitude: 54.43, longitude: 16.38 })
+  setupApi(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
+  const plugin = buildPluginWithApp(app)
+  const routes = registerSelectRoutes(plugin)
+  const tick = startPluginCapturingTick(plugin, {})
+
+  const res = routes.post({ source: 'api' })
+  assert.equal(res.statusCode, 200)
+  tick()
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.active'), 'api')
+  assert.deepEqual(latestMessageValue(app, 'navigation.course.nextPoint').position, { latitude: 54.44, longitude: 16.39 })
+
+  plugin.stop()
+})
+
+test('a calculated XTE is offered for the api source too, same as Axiom/AvNav', () => {
+  const app = createMockApp()
+  setupOwnVessel(app, { latitude: 54.435, longitude: 16.38 }) // off the direct line
+  setupApi(app, {
+    nextPosition: { latitude: 54.44, longitude: 16.39 },
+    previousPosition: { latitude: 54.43, longitude: 16.38 }
+  }) // no crossTrackError field of its own
+  const plugin = buildPluginWithApp(app)
+  plugin.start({})
+
+  assert.ok(Number.isFinite(latestMessageValue(app, 'navigation.courseSources.api.crossTrackError')))
 
   plugin.stop()
 })

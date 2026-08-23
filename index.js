@@ -50,7 +50,20 @@ module.exports = function (app) {
     avnav: '^avnav-'
   }
 
-  const SOURCE_ORDER = ['orca', 'axiom', 'avnav']
+  // The Signal K core server's own Course API (setDestination/activateRoute,
+  // e.g. Freeboard-SK's "click chart to navigate" or "activate route")
+  // writes navigation.course.nextPoint/previousPoint directly, tagged with
+  // this fixed, stable $source -- not a per-boat device identifier like the
+  // other three, so it is never user-configurable the way
+  // routeSourceOrcaMatch etc. are. Requires the server's own
+  // courseApi.apiOnly setting to be true; otherwise the core also
+  // auto-claims from Orca/Axiom's raw NMEA broadcasts and re-publishes
+  // using *their* $source instead of this one, making the two
+  // indistinguishable.
+  const API_SOURCE_ID = 'api'
+  const API_SOURCE_MATCH = /^courseApi$/
+
+  const SOURCE_ORDER = ['orca', 'axiom', 'avnav', API_SOURCE_ID]
 
   const SOURCE_DEFS = {
     orca: {
@@ -69,6 +82,18 @@ module.exports = function (app) {
       label: 'AvNav',
       coursePaths: ['navigation.courseRhumbline', 'navigation.courseGreatCircle', 'navigation.course'],
       allowCalculatedXte: true
+    },
+    // A one-shot PUT (a single chart click) never gets a heartbeat the way
+    // a continuously-broadcasting NMEA source does -- the core server only
+    // republishes navigation.course.* when the destination actually
+    // changes, not on a timer. neverStale means this source counts as
+    // available for as long as it holds a valid position at all, not just
+    // within maxAgeSeconds of being set -- see getSourceData().
+    [API_SOURCE_ID]: {
+      label: 'Manual (API)',
+      coursePaths: ['navigation.course'],
+      allowCalculatedXte: true,
+      neverStale: true
     }
   }
 
@@ -122,8 +147,8 @@ module.exports = function (app) {
 
     router.post('/select', (req, res) => {
       const body = req.body || {}
-      if (!['orca', 'axiom', 'avnav', 'none'].includes(body.source)) {
-        res.status(400).json({ error: 'source must be one of orca, axiom, avnav, none' })
+      if (!['orca', 'axiom', 'avnav', API_SOURCE_ID, 'none'].includes(body.source)) {
+        res.status(400).json({ error: 'source must be one of orca, axiom, avnav, api, none' })
         return
       }
       saveControlState({ selected: body.source, updatedAt: Date.now() })
@@ -209,7 +234,7 @@ module.exports = function (app) {
   }
 
   function sanitizeState (input) {
-    const selected = input && ['orca', 'axiom', 'avnav', 'none'].includes(input.selected)
+    const selected = input && ['orca', 'axiom', 'avnav', API_SOURCE_ID, 'none'].includes(input.selected)
       ? input.selected
       : 'orca'
     const updatedAt = Number(input && input.updatedAt)
@@ -249,7 +274,8 @@ module.exports = function (app) {
       match: {
         orca: compileMatch(opts.routeSourceOrcaMatch, DEFAULT_MATCH.orca),
         axiom: compileMatch(opts.routeSourceAxiomMatch, DEFAULT_MATCH.axiom),
-        avnav: compileMatch(opts.routeSourceAvnavMatch, DEFAULT_MATCH.avnav)
+        avnav: compileMatch(opts.routeSourceAvnavMatch, DEFAULT_MATCH.avnav),
+        [API_SOURCE_ID]: API_SOURCE_MATCH
       }
     }
   }
@@ -450,13 +476,20 @@ module.exports = function (app) {
         stale = { coursePath, xteNode, nextPosNode }
       }
       if (!fresh) {
-        const freshXte = xteNode && isFresh(xteNode, opts.maxAgeSeconds) ? xteNode : null
+        // neverStale sources (the API source) never get re-timestamped by
+        // a heartbeat the way a continuously-broadcasting NMEA source
+        // does -- the core server only republishes navigation.course.*
+        // when the destination actually changes. Age is irrelevant to
+        // whether such a source is still "available"; only whether it
+        // holds a value at all.
+        const okAge = (node) => sourceConfig.neverStale || isFresh(node, opts.maxAgeSeconds)
+        const freshXte = xteNode && okAge(xteNode) ? xteNode : null
         // A fresh-but-corrupt position (finite, but out of lat/lon range)
         // must not count as "available" -- toLatLon() would already null
         // it out of the returned nextPosition either way, but without this
         // check the source would still be reported available with no
         // usable position at all.
-        const freshNextPos = nextPosNode && isFresh(nextPosNode, opts.maxAgeSeconds) && toLatLon(nextPosNode.value) ? nextPosNode : null
+        const freshNextPos = nextPosNode && okAge(nextPosNode) && toLatLon(nextPosNode.value) ? nextPosNode : null
         if (freshXte || freshNextPos) {
           fresh = { coursePath, xteNode: freshXte, nextPosNode: freshNextPos }
         }

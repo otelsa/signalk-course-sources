@@ -16,9 +16,10 @@ const THEME_KEY = 'course-sources-theme'
 const SOURCE_LABELS = {
   orca: 'Orca',
   axiom: 'Axiom',
-  avnav: 'AvNav'
+  avnav: 'AvNav',
+  api: 'Manual (API)'
 }
-const SOURCE_ORDER = ['orca', 'axiom', 'avnav']
+const SOURCE_ORDER = ['orca', 'axiom', 'avnav', 'api']
 
 const state = {
   sources: {},

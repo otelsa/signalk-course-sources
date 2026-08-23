@@ -1,13 +1,14 @@
 # Course Sources
 
-Owns "which of the boat's three known course/route sources -- **Orca**
+Owns "which of the boat's four known course/route sources -- **Orca**
 (N2K src 15), **Axiom** (N2K src 3 / `signalk-axiom-nav-bridge`), **AvNav**
-(WS client, `avnav-*`) -- is currently steering", shows all three side by
-side on a mobile dashboard, and republishes the chosen one into
-`navigation.course.previousPoint`/`nextPoint` (the standard Course API
-paths). `signalk-st4000-control` was reduced to just consuming those paths
-(plus `course-provider`'s `calcValues` computed from them) for its XTE/NMEA
-output -- it no longer knows Orca/Axiom/AvNav exist.
+(WS client, `avnav-*`), **Manual (API)** (any Signal K v2 Course API client,
+e.g. Freeboard-SK's "click chart to navigate") -- is currently steering",
+shows all four side by side on a mobile dashboard, and republishes the
+chosen one into `navigation.course.previousPoint`/`nextPoint` (the standard
+Course API paths). `signalk-st4000-control` was reduced to just consuming
+those paths (plus `course-provider`'s `calcValues` computed from them) for
+its XTE/NMEA output -- it no longer knows any of the four sources exist.
 
 ## Why this plugin is the only writer of `navigation.course.*`
 
@@ -19,6 +20,20 @@ writer, one persisted selection (`control-state.json` under this plugin's
 data dir, survives Signal K restarts), and `priorities.json`'s
 `priorityOverrides` for `navigation.course.previousPoint`/`nextPoint` points
 here.
+
+**A previously undocumented fourth potential writer**: `signalk-server`
+itself ships a built-in Course API module (`api/course`) that, unless
+`courseApi.apiOnly` is set to `true` in `settings.json`, independently
+watches `navigation.courseRhumbline`/`courseGreatCircle` from
+NMEA0183/NMEA2000-tagged sources and can write its own guess to
+`navigation.course.nextPoint`/`previousPoint` -- completely unaware of this
+plugin's own selection. Priority-pinning already made this harmless (an
+unconfigured source never outranks a configured one), but it was still a
+real, silent competitor for the same paths. This install now runs with
+`courseApi.apiOnly: true`, so the core module only ever changes state via an
+explicit `setDestination()`/`activateRoute()` API call (see "Manual (API)"
+below) -- never by auto-claiming from the same raw NMEA sources this plugin
+already reads more carefully.
 
 ## Selection safety
 
@@ -48,7 +63,38 @@ track-start. Rather than treat the whole route as unavailable,
 exact `nextPoint` was seen" as the start (re-latching whenever the
 destination itself changes), published with `type: "VesselPosition"` rather
 than `"Location"` to mark it as invented. Latched per source id so the
-three sources' latches don't clobber each other on the dashboard.
+four sources' latches don't clobber each other on the dashboard.
+
+## Manual (API): the fourth source
+
+Any Signal K v2 Course API client -- in practice, Freeboard-SK's "click the
+chart to navigate" or "activate route" -- calls the core server's
+`setDestination()`/`activateRoute()`, which writes
+`navigation.course.nextPoint`/`previousPoint` directly, tagged with the
+fixed `$source: "courseApi"`. Unlike the other three, this match
+(`API_SOURCE_MATCH`) is a hardcoded constant, not a per-boat configurable
+regex -- `courseApi` is a stable Signal K server identifier, not a device
+identifier that varies by installation. Requires `courseApi.apiOnly: true`
+(see above); otherwise the core module's own auto-claimed-from-NMEA
+republishes would sometimes carry the *external device's* `$source`
+instead of `courseApi`, making "a human explicitly set a destination via an
+API client" indistinguishable from "the core server echoed Orca again".
+
+**Never goes stale.** A chart click is a one-shot PUT, not a continuously
+broadcasting NMEA sentence -- the core server only republishes
+`navigation.course.*` when the destination actually *changes*, so there is
+no heartbeat to compare against `maxAgeSeconds`. `SOURCE_DEFS.api.neverStale`
+makes this source count as available for as long as it holds a valid
+position at all, however long ago it was set; `ageSeconds` is still shown
+on the dashboard for information, it just doesn't gate availability the way
+it does for the other three.
+
+Since `signalk-course-sources` republishes its own selection back onto
+`navigation.course.nextPoint`/`previousPoint` tagged with its own plugin id
+(`signalk-course-sources`, not `courseApi`), selecting "Manual (API)" and
+having this plugin echo it back can never be mistaken for a fresh human
+action -- the `$source` match only ever picks up genuine `courseApi`-tagged
+writes.
 
 ## Signal K paths published
 
