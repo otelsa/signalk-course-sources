@@ -1,7 +1,7 @@
 {
   "name": "signalk-course-sources",
-  "version": "0.5.0",
-  "description": "Owns and republishes the boat's active route (Orca/Axiom/AvNav/Manual API) into navigation.course.*, with a mobile dashboard to view all four side by side and pick which one is active. Never auto-switches on missing/stale data.",
+  "version": "0.7.0",
+  "description": "Owns and republishes the boat's active route into navigation.course.* from a user-configured list of route sources (any N2K/NMEA0183 device, plus the Signal K v2 Course API), with a mobile dashboard to view them side by side and pick which one is active. Never auto-switches on missing/stale data.",
   "main": "index.js",
   "scripts": {
     "test": "node --test test/*.test.js"

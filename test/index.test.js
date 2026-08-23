@@ -18,6 +18,7 @@ function createMockApp () {
   const errors = []
   let courseValue = null
   let courseError = null
+  let savedOptions = null
   // Nested one level below its own unique temp root (mirroring the real
   // ~/.signalk/plugin-config-data/<plugin-id>/ layout) rather than being a
   // direct child of os.tmpdir() -- migrateFromSt4000Control() computes the
@@ -30,9 +31,18 @@ function createMockApp () {
   const dataDir = path.join(testRoot, 'signalk-course-sources')
   fs.mkdirSync(dataDir, { recursive: true })
 
+  let sourcesTree = {}
   return {
     getSelfPath (p) {
       return store.get(p)
+    },
+    // friendlySourceLabel()'s N2K product-info lookup reads this the same
+    // way Signal K's own /signalk/v1/api/sources REST endpoint does.
+    getPath (p) {
+      return p === '/sources' ? sourcesTree : undefined
+    },
+    _setSourcesTree (tree) {
+      sourcesTree = tree
     },
     handleMessage (id, delta) {
       messages.push({ id, delta })
@@ -54,6 +64,12 @@ function createMockApp () {
     // those are two disconnected representations on a real server.
     getCourse () {
       return courseError ? Promise.reject(courseError) : Promise.resolve(courseValue)
+    },
+    // schemaDefaultSources() reads this to pre-fill the config UI's
+    // "sources" array with whatever's actually saved right now, same as
+    // signalk-server's own appCopy.readPluginOptions().
+    readPluginOptions () {
+      return { configuration: savedOptions, enabled: true }
     },
     // Test-only helpers, not part of the real Signal K app interface.
     _setPath (p, value, ageSeconds) {
@@ -98,6 +114,9 @@ function createMockApp () {
     },
     _setCourseError (err) {
       courseError = err
+    },
+    _setSavedOptions (options) {
+      savedOptions = options
     },
     _messages: messages,
     _statusLog: statusLog,
@@ -147,6 +166,18 @@ const ORCA_SOURCE = 'N2kBus.15'
 const AXIOM_SOURCE = 'N2kBus.3'
 const AXIOM_LEGACY_SOURCE = 'signalk-axiom-nav-bridge'
 const AVNAV_SOURCE = 'avnav-1'
+
+// Unlike Orca/Axiom, AvNav's bundled DEFAULT_SOURCES entry ships with an
+// empty sourceIds (its real $source has a random per-install suffix, so
+// there is no fixed id to bundle -- see index.js's own DEFAULT_SOURCES
+// comment) -- so any test exercising AvNav has to configure it explicitly,
+// same as a real user would from the config UI's dropdown after their
+// AvNav actually connects once.
+const AVNAV_ENABLED_SOURCES = [
+  { label: 'Orca', type: 'device', sourceIds: [ORCA_SOURCE] },
+  { label: 'Axiom', type: 'device', sourceIds: [AXIOM_SOURCE, AXIOM_LEGACY_SOURCE] },
+  { label: 'AvNav', type: 'device', sourceIds: [AVNAV_SOURCE] }
+]
 
 function setupSourceFields (app, coursePathBase, sourceKey, fields, ageSeconds) {
   const f = fields || {}
@@ -259,10 +290,19 @@ test('GET /select reports the current selection', () => {
   plugin.stop()
 })
 
+test('GET /select before plugin.start() has ever run reports "none", not a hardcoded device id that might not even be configured', () => {
+  const app = createMockApp()
+  const plugin = buildPluginWithApp(app)
+  const routes = registerSelectRoutes(plugin) // registered, but plugin.start() deliberately not called yet
+
+  assert.equal(routes.get().body.selected, 'none',
+    'the pre-start default must always be a value that\'s valid regardless of config, unlike a specific device id')
+})
+
 test('POST /select switches to a valid source and persists it', () => {
   const app = createMockApp()
   const plugin = buildPluginWithApp(app)
-  plugin.start({})
+  plugin.start({ sources: AVNAV_ENABLED_SOURCES })
   const routes = registerSelectRoutes(plugin)
 
   const res = routes.post({ source: 'avnav' })
@@ -274,7 +314,7 @@ test('POST /select switches to a valid source and persists it', () => {
 
   // Persisted across a restart with the same data dir.
   const plugin2 = buildPluginWithApp(app)
-  plugin2.start({})
+  plugin2.start({ sources: AVNAV_ENABLED_SOURCES })
   assert.equal(registerSelectRoutes(plugin2).get().body.selected, 'avnav')
   plugin2.stop()
 })
@@ -300,8 +340,9 @@ test('POST /select rejects an unrecognised source with 400 and does not change t
 
   const res = routes.post({ source: 'garmin' })
   assert.equal(res.statusCode, 400)
-  assert.match(res.body.error, /orca, axiom, avnav, none/)
-  assert.doesNotMatch(res.body.error, /\bapi\b/, 'api must not be offered as valid while enableManualApiSource is off (the default)')
+  assert.match(res.body.error, /orca, axiom, none/,
+    'avnav is not in the built-in defaults any more -- its real $source has no fixed id to bundle, see DEFAULT_SOURCES')
+  assert.doesNotMatch(res.body.error, /\bapi\b/, 'the api source must not be offered as valid unless a courseapi-type entry is configured')
   assert.equal(routes.get().body.selected, 'orca', 'a rejected POST must not change the stored selection')
 
   plugin.stop()
@@ -369,6 +410,29 @@ test('migrates the selection from signalk-st4000-control\'s legacy control-state
   plugin2.stop()
 })
 
+test('a migrated legacy routeSource that doesn\'t resolve under the current config falls back to the first configured source, not "none"', () => {
+  // Different from a real prior selection made WITHIN this plugin going
+  // stale (which does fall back to "none", see the sanitizeState tests
+  // below) -- a one-time hint from signalk-st4000-control's own separate
+  // config is only a best-effort continuity guess, not an established
+  // fact this plugin's own safety model needs to protect. If that guess
+  // doesn't resolve (e.g. legacy routeSource:"avnav" but this install's
+  // AvNav entry has no sourceIds picked yet), voiding the route on the
+  // very first start would be exactly the surprise migrateFromSt4000Control
+  // exists to avoid.
+  const app = createMockApp()
+  const legacyDir = path.join(path.dirname(app._dataDir), 'signalk-st4000-control')
+  fs.mkdirSync(legacyDir, { recursive: true })
+  fs.writeFileSync(path.join(legacyDir, 'control-state.json'), JSON.stringify({ routeSource: 'avnav' }))
+
+  const plugin = buildPluginWithApp(app)
+  plugin.start({}) // default sources -- AvNav's own entry has no sourceIds, so it isn't configured
+  assert.equal(registerSelectRoutes(plugin).get().body.selected, 'orca',
+    'must default to the first configured source, same as a genuinely fresh install, not void the route')
+
+  plugin.stop()
+})
+
 test('an unreadable/absent legacy file falls back to the orca default, not a crash', () => {
   const app = createMockApp()
   const plugin = buildPluginWithApp(app)
@@ -386,29 +450,165 @@ test('a corrupt own control-state.json falls back to the orca default rather tha
   plugin.stop()
 })
 
-// --- Regex match compilation -------------------------------------------------
+// --- sources config: device matching, auto-derived ids, the "sources" array -
 
-test('an invalid custom regex pattern falls back to the default rather than crashing plugin.start', () => {
+test('a device entry with an empty sourceIds list is skipped, not crashing plugin.start', () => {
   const app = createMockApp()
   setupOwnVessel(app)
   setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
   const plugin = buildPluginWithApp(app)
 
-  assert.doesNotThrow(() => plugin.start({ routeSourceOrcaMatch: '(unclosed' }))
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.available'), true,
-    'the default Orca pattern must still be in effect after an invalid override')
+  assert.doesNotThrow(() => plugin.start({
+    sources: [
+      { label: 'Orca', type: 'device', sourceIds: [] },
+      { label: 'Axiom', type: 'device', sourceIds: [AXIOM_SOURCE] }
+    ]
+  }))
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.available'), undefined,
+    'a source with no usable match must not exist at all, not just report unavailable')
+  assert.equal(registerSelectRoutes(plugin).get().body.selected, 'axiom',
+    'the broken entry must not be selectable, and must not be the fallback default either')
 
   plugin.stop()
 })
 
-test('a valid custom regex is actually used for matching', () => {
+test('sourceIds (picked from a dropdown of currently-seen $source values) match a device -- no regex ever typed by a human', () => {
   const app = createMockApp()
   setupOwnVessel(app)
-  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'my-custom-orca', { latitude: 54.44, longitude: 16.39 })
+  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'N2kBusLookout.41', { latitude: 54.44, longitude: 16.39 })
   const plugin = buildPluginWithApp(app)
-  plugin.start({ routeSourceOrcaMatch: '^my-custom-orca$' })
+  plugin.start({ sources: [{ label: 'Garmin', type: 'device', sourceIds: ['N2kBusLookout.41'] }] })
 
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.available'), true)
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.garmin.available'), true)
+
+  plugin.stop()
+})
+
+test('multiple sourceIds on one entry all count -- an "or" of exact ids, same as the old alternation regex did', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'src-b', { latitude: 54.44, longitude: 16.39 })
+  const plugin = buildPluginWithApp(app)
+  plugin.start({ sources: [{ label: 'Garmin', type: 'device', sourceIds: ['src-a', 'src-b'] }] })
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.garmin.available'), true)
+
+  plugin.stop()
+})
+
+test('a device label is auto-slugified into its internal id/path segment', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'my-src', { latitude: 54.44, longitude: 16.39 })
+  const plugin = buildPluginWithApp(app)
+  plugin.start({ sources: [{ label: 'My Garmin!!', type: 'device', sourceIds: ['my-src'] }] })
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.my-garmin.available'), true,
+    '"My Garmin!!" must slugify to "my-garmin" (lowercased, non-alphanumerics collapsed to single hyphens, trimmed)')
+
+  plugin.stop()
+})
+
+test('two entries whose labels slugify to the same id get "-2", "-3", ... appended, not silently merged', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'src-a', { latitude: 54.44, longitude: 16.39 })
+  app._setSourceValue('navigation.courseRhumbline.nextPoint.position', 'src-b', { latitude: 1, longitude: 1 })
+  const plugin = buildPluginWithApp(app)
+  plugin.start({
+    sources: [
+      { label: 'Garmin', type: 'device', sourceIds: ['src-a'] },
+      { label: 'Garmin', type: 'device', sourceIds: ['src-b'] }
+    ]
+  })
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.garmin.available'), true)
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.garmin-2.available'), true,
+    'the second "Garmin" entry must get its own distinct id, not overwrite the first')
+
+  plugin.stop()
+})
+
+test('reordering two same-labeled entries (without touching their own sourceIds) never repoints which physical device an id resolves to', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'src-a', { latitude: 54.44, longitude: 16.39 })
+  app._setSourceValue('navigation.courseRhumbline.nextPoint.position', 'src-b', { latitude: 1, longitude: 1 })
+  const plugin = buildPluginWithApp(app)
+  // Reversed array order vs. the test above -- src-b listed first this time.
+  plugin.start({
+    sources: [
+      { label: 'Garmin', type: 'device', sourceIds: ['src-b'] },
+      { label: 'Garmin', type: 'device', sourceIds: ['src-a'] }
+    ]
+  })
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.garmin.available'), true,
+    'id assignment must be content-based (sorted by sourceIds), not array position -- "garmin" must still mean the src-a entry')
+  assert.deepEqual(latestMessageValue(app, 'navigation.courseSources.garmin.nextPoint').position, { latitude: 54.44, longitude: 16.39 })
+  assert.deepEqual(latestMessageValue(app, 'navigation.courseSources.garmin-2.nextPoint').position, { latitude: 1, longitude: 1 })
+
+  plugin.stop()
+})
+
+test('a device labeled "Active", "Mode", or "ActiveLabel" is never assigned those reserved ids', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'my-src', { latitude: 54.44, longitude: 16.39 })
+  const plugin = buildPluginWithApp(app)
+  plugin.start({ sources: [{ label: 'Active', type: 'device', sourceIds: ['my-src'] }] })
+
+  // A colliding label must fall through to slugify's own "-2" collision
+  // suffix against the reserved word, not silently corrupt
+  // navigation.courseSources.active (the plain selection-id leaf) or
+  // vanish from the webapp (which filters 'active' out as a META_KEY).
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.active'), 'active-2',
+    'the top-level .active selection leaf must stay a plain string, never overwritten by a same-named source subtree')
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.active-2.available'), true,
+    'the device itself must still get a real, distinct, non-reserved id')
+
+  plugin.stop()
+})
+
+test('an empty sources array falls back to the built-in Orca/Axiom/AvNav defaults rather than leaving nothing selectable', () => {
+  const app = createMockApp()
+  const plugin = buildPluginWithApp(app)
+  plugin.start({ sources: [] })
+
+  assert.equal(registerSelectRoutes(plugin).get().body.selected, 'orca')
+
+  plugin.stop()
+})
+
+test('a "courseapi"-type sources[] entry is equivalent to the legacy enableManualApiSource:true flag', async () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
+  const plugin = buildPluginWithApp(app)
+  const tick = startPluginCapturingTick(plugin, { sources: [{ label: 'Manual (API)', type: 'courseapi' }] })
+  await flushApiSourceRefresh()
+  tick()
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), true)
+  assert.deepEqual(latestMessageValue(app, 'navigation.courseSources.api.nextPoint').position, { latitude: 54.44, longitude: 16.39 })
+
+  plugin.stop()
+})
+
+test('a second "courseapi"-type entry has no effect -- only the first one counts', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  const plugin = buildPluginWithApp(app)
+  plugin.start({
+    sources: [
+      { label: 'Manual (API)', type: 'courseapi' },
+      { label: 'Manual (API) again', type: 'courseapi' }
+    ]
+  })
+
+  assert.equal(registerSelectRoutes(plugin).get().body.selected, 'api')
+  const res = registerSelectRoutes(plugin).post({ source: 'api' })
+  assert.equal(res.statusCode, 200)
 
   plugin.stop()
 })
@@ -527,6 +727,32 @@ test('a calculated XTE is only ever offered for sources with allowCalculatedXte 
   plugin.stop()
 })
 
+test('Orca\'s allowCalculatedXte:false survives a config round-trip through the actual schema shape, not just the internal DEFAULT_SOURCES constant', () => {
+  // Regression test: toSchemaSourceShape() used to drop allowCalculatedXte
+  // entirely, and buildSourceDefs() defaults a *missing* allowCalculatedXte
+  // to true -- so the very first time a human opened the config page and
+  // saved it (even without touching Orca's entry at all, e.g. just to pick
+  // AvNav's sourceIds from the dropdown, see the README), Orca's
+  // crossTrackError would silently start being computed instead of staying
+  // null. This must start from plugin.schema()'s own default, the exact
+  // shape a save round-trips, not the DEFAULT_SOURCES constant directly.
+  const app = createMockApp()
+  setupOwnVessel(app, { latitude: 54.435, longitude: 16.38 })
+  setupOrca(app, {
+    nextPosition: { latitude: 54.44, longitude: 16.39 },
+    previousPosition: { latitude: 54.43, longitude: 16.38 }
+  }) // no crossTrackError field of its own
+  const plugin = buildPluginWithApp(app)
+
+  const roundTrippedSources = plugin.schema().properties.sources.default
+  plugin.start({ sources: roundTrippedSources })
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.orca.crossTrackError'), null,
+    'must still refuse to compute a fallback XTE for Orca after a save round-trip, same as with the raw internal default')
+
+  plugin.stop()
+})
+
 test('a source-provided crossTrackError of exactly 0 is not replaced by a calculated fallback', () => {
   const app = createMockApp()
   setupOwnVessel(app, { latitude: 54.43, longitude: 16.38 })
@@ -548,7 +774,7 @@ test('a source with no previousPoint of its own latches the vessel\'s current po
   setupOwnVessel(app, { latitude: 54.43, longitude: 16.38 })
   setupAvnav(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }) // no previousPosition
   const plugin = buildPluginWithApp(app)
-  plugin.start({})
+  plugin.start({ sources: AVNAV_ENABLED_SOURCES })
 
   const previousPoint = latestMessageValue(app, 'navigation.courseSources.avnav.previousPoint')
   assert.deepEqual(previousPoint.position, { latitude: 54.43, longitude: 16.38 })
@@ -562,7 +788,7 @@ test('the latched route start stays put across cycles with the same destination,
   setupOwnVessel(app, { latitude: 54.43, longitude: 16.38 })
   setupAvnav(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
   const plugin = buildPluginWithApp(app)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { sources: AVNAV_ENABLED_SOURCES })
 
   setupOwnVessel(app, { latitude: 54.50, longitude: 16.50 }) // vessel has moved a lot
   setupAvnav(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }) // same destination
@@ -580,7 +806,7 @@ test('a new destination re-latches the route start at the vessel\'s new current 
   setupOwnVessel(app, { latitude: 54.43, longitude: 16.38 })
   setupAvnav(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
   const plugin = buildPluginWithApp(app)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { sources: AVNAV_ENABLED_SOURCES })
 
   setupOwnVessel(app, { latitude: 54.50, longitude: 16.50 })
   setupAvnav(app, { nextPosition: { latitude: 54.60, longitude: 16.60 } }) // a genuinely new destination
@@ -598,7 +824,7 @@ test('a source with no name/ID of its own gets a sequential fallback waypoint id
   setupOwnVessel(app)
   setupAvnav(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }) // bare lat/lon, no name
   const plugin = buildPluginWithApp(app)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { sources: AVNAV_ENABLED_SOURCES })
 
   const firstId = latestMessageValue(app, 'navigation.courseSources.avnav.nextPoint').name
   assert.match(firstId, /^\d+$/, 'must be a plain sequential integer, not a hash or the raw position')
@@ -811,34 +1037,34 @@ test('a calculated XTE is offered for the api source too, same as Axiom/AvNav', 
   plugin.stop()
 })
 
-// --- enableManualApiSource: the config toggle and its precondition -------
+// --- the api ("Manual (API)") source: absent unless configured -------------
 
-test('the api source is unavailable and not selectable while enableManualApiSource is off, even with a real destination set', async () => {
+test('with no "courseapi"-type source configured, the api source publishes nothing at all and is not selectable, even with a real destination set', async () => {
   const app = createMockApp()
   setupOwnVessel(app)
   app._setCourse(apiDestination({ latitude: 54.44, longitude: 16.39 }, { latitude: 54.43, longitude: 16.38 }))
   const plugin = buildPluginWithApp(app)
   const routes = registerSelectRoutes(plugin)
-  plugin.start({}) // enableManualApiSource defaults to false
+  plugin.start({}) // no "courseapi"-type entry in the (default) sources list
   await flushApiSourceRefresh()
 
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.enabled'), false)
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), false,
-    'a real destination existing server-side must not make this source usable while the toggle is off')
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.available'), undefined,
+    'a real destination existing server-side must not make this source appear at all while it is not configured')
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.serverApiOnlyOk'), undefined)
 
   const res = routes.post({ source: 'api' })
-  assert.equal(res.statusCode, 400, 'must not be selectable while disabled')
+  assert.equal(res.statusCode, 400, 'must not be selectable while not configured')
 
   plugin.stop()
 })
 
-test('enabled is published as true once enableManualApiSource is on', () => {
+test('serverApiOnlyOk is published once a "courseapi"-type source is configured, proving the source now exists', () => {
   const app = createMockApp()
   setupOwnVessel(app)
   const plugin = buildPluginWithApp(app)
   plugin.start({ enableManualApiSource: true })
 
-  assert.equal(latestMessageValue(app, 'navigation.courseSources.api.enabled'), true)
+  assert.notEqual(latestMessageValue(app, 'navigation.courseSources.api.serverApiOnlyOk'), undefined)
 
   plugin.stop()
 })
@@ -860,7 +1086,13 @@ test('serverApiOnlyOk reflects the required courseApi.apiOnly server setting', (
   plugin2.stop()
 })
 
-test('a persisted "api" selection falls back to orca if enableManualApiSource is off on the next start', () => {
+test('a persisted "api" selection falls back to "none" (not a different live source) once the courseapi entry is removed', () => {
+  // Not "orca": a real prior selection that stops resolving must void the
+  // route the same way a selected source going stale does, never silently
+  // reassign control to whatever else happens to be configured -- see
+  // sanitizeState's own comment for why this differs from the "no real
+  // prior selection at all" (fresh install) case, which does default to
+  // sourceOrder[0].
   const app = createMockApp()
   const plugin = buildPluginWithApp(app)
   plugin.start({ enableManualApiSource: true })
@@ -868,9 +1100,27 @@ test('a persisted "api" selection falls back to orca if enableManualApiSource is
   plugin.stop()
 
   const plugin2 = buildPluginWithApp(app)
-  plugin2.start({}) // toggle off this time
-  assert.equal(registerSelectRoutes(plugin2).get().body.selected, 'orca',
-    'a selection the current config no longer allows must not be silently kept')
+  plugin2.start({}) // the courseapi entry is gone this time
+  assert.equal(registerSelectRoutes(plugin2).get().body.selected, 'none',
+    'a selection the current config no longer allows must not be silently kept, nor silently reassigned to a different source')
+  plugin2.stop()
+})
+
+test('a persisted device selection falls back to "none" (not a different live source) once that device\'s entry is removed from config', () => {
+  const app = createMockApp()
+  setupOwnVessel(app)
+  setupAvnav(app, { nextPosition: { latitude: 1, longitude: 1 } }) // still fresh and available under the new config
+  const plugin = buildPluginWithApp(app)
+  plugin.start({ sources: AVNAV_ENABLED_SOURCES })
+  registerSelectRoutes(plugin).post({ source: 'avnav' })
+  plugin.stop()
+
+  // A maintenance edit removes the AvNav entry entirely (not just toggling
+  // a feature flag) -- e.g. the device was decommissioned.
+  const plugin2 = buildPluginWithApp(app)
+  plugin2.start({ sources: [{ label: 'Orca', type: 'device', sourceIds: [ORCA_SOURCE] }] })
+  assert.equal(registerSelectRoutes(plugin2).get().body.selected, 'none',
+    'must not silently start steering from Orca just because it happens to be sourceOrder[0] now')
   plugin2.stop()
 })
 
@@ -920,7 +1170,7 @@ test('never auto-switches: the selected source going stale voids the route inste
   setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 }, previousPosition: { latitude: 54.43, longitude: 16.38 } })
   setupAvnav(app, { nextPosition: { latitude: 1, longitude: 1 } }) // available too, but never selected
   const plugin = buildPluginWithApp(app)
-  const tick = startPluginCapturingTick(plugin, { maxAgeSeconds: 10 })
+  const tick = startPluginCapturingTick(plugin, { sources: AVNAV_ENABLED_SOURCES, maxAgeSeconds: 10 })
 
   assert.equal(latestMessageValue(app, 'navigation.courseSources.active'), 'orca')
   assert.ok(latestMessageValue(app, 'navigation.course.nextPoint'), 'sanity: orca route published while fresh')
@@ -976,7 +1226,7 @@ test('the latched-start previousPoint is published with type VesselPosition on n
   setupAvnav(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }) // no previousPoint -- triggers the latch
   const plugin = buildPluginWithApp(app)
   const routes = registerSelectRoutes(plugin)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { sources: AVNAV_ENABLED_SOURCES })
   routes.post({ source: 'avnav' })
   tick()
 
@@ -992,7 +1242,7 @@ test('activeLabel is "None" when nothing is selected, and the real label otherwi
   const app = createMockApp()
   const plugin = buildPluginWithApp(app)
   const routes = registerSelectRoutes(plugin)
-  const tick = startPluginCapturingTick(plugin, {})
+  const tick = startPluginCapturingTick(plugin, { sources: AVNAV_ENABLED_SOURCES })
 
   routes.post({ source: 'none' })
   tick()
@@ -1037,6 +1287,227 @@ test('default metadata is published for active/activeLabel/mode and each source\
   assert.equal(latestMeta(app, 'navigation.courseSources.orca.crossTrackError').units, 'm')
 
   plugin.stop()
+})
+
+// --- plugin.schema(): the config UI's dynamic "sources" array --------------
+// signalk-server calls plugin.schema() fresh every time the admin config
+// page is opened (see interfaces/plugins.js's getPluginResponseInfo) rather
+// than once at plugin load -- that's what makes a live-scraped dropdown of
+// $source ids possible at all.
+
+test('plugin.schema() offers currently-seen $source values as sourceIds options, not a fixed list', () => {
+  const app = createMockApp()
+  setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
+  setupAvnav(app, { nextPosition: { latitude: 1, longitude: 1 } })
+  const plugin = buildPluginWithApp(app)
+
+  const ids = plugin.schema().properties.sources.items.properties.sourceIds.items.enum
+  assert.ok(ids.includes(ORCA_SOURCE), 'a device currently reporting route data must be offered')
+  assert.ok(ids.includes(AVNAV_SOURCE))
+  assert.ok(!ids.includes('courseApi'), 'the built-in Course API is its own "type", not a pickable device id')
+})
+
+test('plugin.schema() never offers this plugin\'s own republished route as a pickable device', () => {
+  // publishSelectedRoute() writes navigation.course.nextPoint/previousPoint
+  // tagged with this plugin's own $source, the same as any other device's
+  // handleMessage-published data -- and navigation.course is one of
+  // COURSE_PATH_ROOTS, so without an explicit exclusion the plugin would
+  // offer itself as a source to match against its own output.
+  const app = createMockApp()
+  app._setSourceValue('navigation.course.nextPoint.position', 'signalk-course-sources', { latitude: 54.44, longitude: 16.39 })
+  const plugin = buildPluginWithApp(app)
+
+  const ids = plugin.schema().properties.sources.items.properties.sourceIds.items.enum
+  assert.ok(!ids || !ids.includes('signalk-course-sources'), 'must never offer the plugin\'s own id as a pickable device')
+})
+
+test('plugin.schema()\'s sourceIds dropdown still offers an already-configured id even if that device is currently disconnected', () => {
+  // Otherwise a device that's already picked and working, but happens to
+  // be powered off at the exact moment the admin page is opened, would
+  // vanish from its own field's option list -- risking it getting silently
+  // dropped on the next save depending on how the admin UI's array widget
+  // reconciles formData against a shrunk enum.
+  const app = createMockApp()
+  // Nothing live at all right now -- not even setupOrca/setupAvnav.
+  app._setSavedOptions({ sources: [{ label: 'Garmin', type: 'device', sourceIds: ['N2kBusLookout.99'] }] })
+  const plugin = buildPluginWithApp(app)
+
+  const ids = plugin.schema().properties.sources.items.properties.sourceIds.items.enum
+  assert.ok(ids.includes('N2kBusLookout.99'), 'a configured-but-currently-offline device must still appear as an option')
+})
+
+test('plugin.schema()\'s sourceIds dropdown shows an N2K device\'s model/manufacturer, not just its bare $source', () => {
+  const app = createMockApp()
+  setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }) // ORCA_SOURCE = 'N2kBus.15'
+  app._setSourcesTree({ N2kBus: { 15: { n2k: { modelId: 'Orca Core', manufacturerCode: 'Orca Technologies AS' } } } })
+  const plugin = buildPluginWithApp(app)
+
+  const idsSchema = plugin.schema().properties.sources.items.properties.sourceIds.items
+  const i = idsSchema.enum.indexOf(ORCA_SOURCE)
+  assert.ok(i !== -1)
+  assert.equal(idsSchema.enumNames[i], 'N2kBus.15 (Orca Core) [Orca Technologies AS]')
+})
+
+test('plugin.schema()\'s sourceIds dropdown shows just the model, or just the manufacturer, when N2K only reported one of the two', () => {
+  const app = createMockApp()
+  setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }) // ORCA_SOURCE = 'N2kBus.15'
+  app._setSourceValue('navigation.courseRhumbline.nextPoint.position', 'N2kBus.16', { latitude: 1, longitude: 1 })
+  app._setSourcesTree({
+    N2kBus: {
+      15: { n2k: { modelId: 'Orca Core' } }, // no manufacturerCode
+      16: { n2k: { manufacturerCode: 'Furuno' } } // no modelId
+    }
+  })
+  const plugin = buildPluginWithApp(app)
+
+  const idsSchema = plugin.schema().properties.sources.items.properties.sourceIds.items
+  assert.equal(idsSchema.enumNames[idsSchema.enum.indexOf(ORCA_SOURCE)], 'N2kBus.15 (Orca Core)')
+  assert.equal(idsSchema.enumNames[idsSchema.enum.indexOf('N2kBus.16')], 'N2kBus.16 [Furuno]')
+})
+
+test('plugin.schema() never throws even if app.getPath itself throws', () => {
+  const app = createMockApp()
+  setupOrca(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } })
+  app.getPath = () => { throw new Error('boom') }
+  const plugin = buildPluginWithApp(app)
+
+  let schema
+  assert.doesNotThrow(() => { schema = plugin.schema() })
+  const idsSchema = schema.properties.sources.items.properties.sourceIds.items
+  assert.equal(idsSchema.enumNames[idsSchema.enum.indexOf(ORCA_SOURCE)], ORCA_SOURCE,
+    'a getPath failure must fall back to the plain id, not break the whole dropdown')
+})
+
+test('plugin.schema()\'s sourceIds dropdown labels an NMEA0183 talker id (e.g. "II") in plain English', () => {
+  const app = createMockApp()
+  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'SeatalkConverterNMEAin.II', { latitude: 54.44, longitude: 16.39 })
+  const plugin = buildPluginWithApp(app)
+
+  const idsSchema = plugin.schema().properties.sources.items.properties.sourceIds.items
+  const i = idsSchema.enum.indexOf('SeatalkConverterNMEAin.II')
+  assert.equal(idsSchema.enumNames[i], 'SeatalkConverterNMEAin.II (Integrated Instrumentation)')
+})
+
+test('plugin.schema()\'s sourceIds dropdown falls back to the plain id with no product info and no known talker id', () => {
+  const app = createMockApp()
+  setupAvnav(app, { nextPosition: { latitude: 1, longitude: 1 } }) // AVNAV_SOURCE = 'avnav-1', no dot at all
+  const plugin = buildPluginWithApp(app)
+
+  const idsSchema = plugin.schema().properties.sources.items.properties.sourceIds.items
+  const i = idsSchema.enum.indexOf(AVNAV_SOURCE)
+  assert.equal(idsSchema.enumNames[i], AVNAV_SOURCE)
+})
+
+test('plugin.schema()\'s sourceIds has no enum constraint at all when nothing has ever reported yet', () => {
+  const app = createMockApp()
+  const plugin = buildPluginWithApp(app)
+
+  const idsSchema = plugin.schema().properties.sources.items.properties.sourceIds.items
+  assert.equal(idsSchema.enum, undefined, 'an empty enum would make the dropdown impossible to use, not just empty')
+})
+
+test('plugin.schema()\'s "sources" default mirrors an already-saved new-style config as-is', () => {
+  const app = createMockApp()
+  app._setSavedOptions({ sources: [{ label: 'Garmin', type: 'device', sourceIds: ['N2kBusLookout.9'] }] })
+  const plugin = buildPluginWithApp(app)
+
+  assert.deepEqual(plugin.schema().properties.sources.default, [{ label: 'Garmin', type: 'device', sourceIds: ['N2kBusLookout.9'] }])
+})
+
+test('plugin.schema()\'s "sources" default falls back to the built-in defaults if the saved array is empty or entirely unusable, mirroring buildSourceDefs', () => {
+  // buildSourceDefs() itself falls back to DEFAULT_SOURCES for an empty (or
+  // entirely-unusable) sources array at RUNTIME -- without this, the config
+  // page would show an empty/broken list while the plugin is actually still
+  // running on the built-in defaults underneath, a confusing mismatch.
+  const app = createMockApp()
+  app._setSavedOptions({ sources: [] })
+  const plugin = buildPluginWithApp(app)
+
+  const defaults = plugin.schema().properties.sources.default
+  assert.deepEqual(defaults.map(s => s.label), ['Orca', 'Axiom', 'AvNav'],
+    'an empty saved array must preview the same built-in defaults buildSourceDefs() actually falls back to')
+})
+
+test('plugin.schema()\'s "sources" default also falls back to the built-in defaults when the saved array is non-empty but every entry is unusable', () => {
+  const app = createMockApp()
+  app._setSavedOptions({ sources: [{ label: '', type: 'device', sourceIds: ['x'] }, { label: 'Ghost', type: 'device', sourceIds: [] }] })
+  const plugin = buildPluginWithApp(app)
+
+  const defaults = plugin.schema().properties.sources.default
+  assert.deepEqual(defaults.map(s => s.label), ['Orca', 'Axiom', 'AvNav'])
+})
+
+test('plugin.schema()\'s "sources" default translates a pre-0.6.0 saved config (fixed fields) into the new shape', () => {
+  const app = createMockApp()
+  app._setSavedOptions({ routeSourceOrcaMatch: '^custom$', enableManualApiSource: true })
+  const plugin = buildPluginWithApp(app)
+
+  const defaults = plugin.schema().properties.sources.default
+  assert.deepEqual(defaults.find(s => s.label === 'Orca').sourceIds, ['custom'],
+    'a single-literal anchored pattern must unpack losslessly into an exact sourceIds match')
+  assert.ok(defaults.some(s => s.type === 'courseapi'), 'enableManualApiSource:true must translate into a courseapi-type entry')
+})
+
+test('a pre-0.6.0 alternation pattern ("(a|b)") unpacks into multiple sourceIds, including escaped literals', () => {
+  const app = createMockApp()
+  app._setSavedOptions({ routeSourceAxiomMatch: '^(N2kBus\\.3|signalk-axiom-nav-bridge)$' })
+  const plugin = buildPluginWithApp(app)
+
+  const defaults = plugin.schema().properties.sources.default
+  assert.deepEqual(defaults.find(s => s.label === 'Axiom').sourceIds, ['N2kBus.3', 'signalk-axiom-nav-bridge'])
+})
+
+test('the config UI preview for a pre-0.6.0 prefix pattern ("^avnav-") shows a live snapshot of whatever currently matches it', () => {
+  const app = createMockApp()
+  app._setSourceValue('navigation.courseGreatCircle.nextPoint.position', 'avnav-some-uuid', { latitude: 1, longitude: 1 })
+  app._setSavedOptions({ routeSourceAvnavMatch: '^avnav-' })
+  const plugin = buildPluginWithApp(app)
+
+  const defaults = plugin.schema().properties.sources.default
+  assert.deepEqual(defaults.find(s => s.label === 'AvNav').sourceIds, ['avnav-some-uuid'],
+    'must snapshot the currently-connected id, not keep the prefix pattern itself around')
+})
+
+test('unlike the config UI preview, the actual RUNTIME match for a pre-0.6.0 prefix pattern keeps working even if nothing matched it yet at plugin.start()', () => {
+  // The scenario this guards against: a real Signal K restart is exactly
+  // when this migration is most likely to run, and exactly when a
+  // websocket client like AvNav may not have reconnected yet -- a
+  // snapshot-based match (as legacyPreviewSources/sourceIdsFromLegacyPattern
+  // use for the config UI, tested above) would capture "nothing" here and
+  // silently drop the source for the rest of this run. The actual running
+  // config must keep matching by the original pattern instead -- see
+  // legacySourcesFromOptions/legacyDeviceEntry.
+  const app = createMockApp()
+  setupOwnVessel(app)
+  const plugin = buildPluginWithApp(app)
+  const tick = startPluginCapturingTick(plugin, { routeSourceAvnavMatch: '^avnav-' }) // nothing avnav-* connected yet
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.avnav.available'), false,
+    'sanity: genuinely nothing connected yet')
+
+  setupAvnav(app, { nextPosition: { latitude: 54.44, longitude: 16.39 } }) // "reconnects" a moment later
+  tick()
+
+  assert.equal(latestMessageValue(app, 'navigation.courseSources.avnav.available'), true,
+    'the original prefix pattern must still be matching on later cycles, not frozen from plugin.start() time')
+
+  plugin.stop()
+})
+
+test('plugin.schema()\'s "sources" default falls back to the plain built-in defaults with nothing saved yet', () => {
+  const app = createMockApp()
+  const plugin = buildPluginWithApp(app)
+
+  const defaults = plugin.schema().properties.sources.default
+  assert.deepEqual(defaults.map(s => s.label), ['Orca', 'Axiom', 'AvNav'])
+})
+
+test('plugin.schema() never throws even if app.readPluginOptions itself throws', () => {
+  const app = createMockApp()
+  app.readPluginOptions = () => { throw new Error('disk error') }
+  const plugin = buildPluginWithApp(app)
+
+  assert.doesNotThrow(() => plugin.schema())
 })
 
 // --- Robustness / security --------------------------------------------------

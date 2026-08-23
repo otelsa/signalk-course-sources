@@ -7,22 +7,24 @@
 // restarts) and never auto-switches on missing/stale data -- see index.js.
 // This app only ever proposes one explicit, human-confirmed change at a
 // time.
+//
+// The set of sources (and what to call them) is entirely config-driven on
+// the server side now -- an arbitrary, user-extensible "sources" array, not
+// a fixed Orca/Axiom/AvNav/API list -- so this app has no id-to-label table
+// of its own. It discovers both the ids and the display labels purely from
+// the live payload's own keys and each source's own .label field, and
+// (re)builds the card list whenever that set of ids changes.
 
 const SOURCES_ENDPOINT = '/signalk/v1/api/vessels/self/navigation/courseSources'
 const CONTROL_ENDPOINT = '/plugins/signalk-course-sources/select'
 const POLL_MS = 1500
 const THEME_KEY = 'course-sources-theme'
-
-const SOURCE_LABELS = {
-  orca: 'Orca',
-  axiom: 'Axiom',
-  avnav: 'AvNav',
-  api: 'Manual (API)'
-}
-const SOURCE_ORDER = ['orca', 'axiom', 'avnav', 'api']
-const API_SOURCE_ID = 'api'
+// Everything else under navigation.courseSources is a per-source id.
+const META_KEYS = ['active', 'activeLabel', 'mode']
 
 const state = {
+  sourceIds: [],
+  labels: {},
   sources: {},
   active: null,
   mode: null,
@@ -54,8 +56,14 @@ els.confirmSheet.addEventListener('click', (event) => {
 })
 
 applyTheme()
-buildCards()
-poll()
+// A placeholder, not nothing: buildCards() only ever runs once the first
+// poll() succeeds (it needs real ids/labels from the server), so without
+// this the whole card area would just be blank -- no feedback at all --
+// for as long as the very first fetch keeps failing (server still
+// starting up, flaky connection, ...). renderCardsPlaceholder() below
+// keeps this current until buildCards() replaces it for good.
+renderCardsPlaceholder('Warte auf Signal K …')
+poll() // builds the real card list itself once the first response arrives
 probeAuth()
 setInterval(poll, POLL_MS)
 setInterval(probeAuth, POLL_MS * 4)
@@ -72,21 +80,21 @@ function toggleTheme () {
   applyTheme()
 }
 
-function buildCards () {
+function buildCards (ids) {
   els.cards.innerHTML = ''
-  for (const id of SOURCE_ORDER) {
+  for (const id of ids) {
     const card = document.createElement('article')
     card.className = 'card'
     card.id = `card-${id}`
     card.innerHTML = `
       <div class="card-head">
         <div class="card-title">
-          <span>${SOURCE_LABELS[id]}</span>
+          <span>${escapeHtml(state.labels[id] || id)}</span>
           <span class="active-tag hidden" id="tag-${id}">AKTIV</span>
         </div>
         <span class="avail-pill" id="avail-${id}">…</span>
       </div>
-      ${id === API_SOURCE_ID ? `<div class="row-value warn-row hidden" id="warn-${id}"></div>` : ''}
+      <div class="row-value warn-row hidden" id="warn-${id}"></div>
       <div class="card-rows">
         <div class="full">
           <div class="row-label">Route / nächster WP</div>
@@ -116,6 +124,14 @@ function buildCards () {
   }
 }
 
+// Labels come from the plugin config (a human-typed "Display name"), not a
+// fixed trusted dict any more -- escaped before ever going into innerHTML.
+function escapeHtml (text) {
+  const div = document.createElement('div')
+  div.textContent = text
+  return div.innerHTML
+}
+
 async function poll () {
   try {
     const response = await fetch(SOURCES_ENDPOINT, { cache: 'no-store' })
@@ -126,9 +142,24 @@ async function poll () {
     }
     const data = await response.json()
     state.lastFetchOk = true
+
+    const ids = Object.keys(data).filter(key => !META_KEYS.includes(key))
+    const labels = {}
+    for (const id of ids) {
+      labels[id] = nodeValue(data[id] && data[id].label) || id
+    }
+    state.labels = labels
+    if (ids.join('|') !== state.sourceIds.join('|')) {
+      // The configured source list itself only ever changes via a plugin
+      // restart (a config save), so this is rare -- but cheap to check on
+      // every poll and avoids ever showing a stale/removed source's card.
+      state.sourceIds = ids
+      buildCards(ids)
+    }
+
     state.active = nodeValue(data.active)
     state.mode = nodeValue(data.mode)
-    for (const id of SOURCE_ORDER) {
+    for (const id of ids) {
       state.sources[id] = parseSource(data[id])
     }
     render()
@@ -166,9 +197,8 @@ function parseSource (raw) {
     bearingTrue: nodeValue(raw.bearingTrue),
     bearingMagnetic: nodeValue(raw.bearingMagnetic),
     crossTrackError: nodeValue(raw.crossTrackError),
-    // Only ever present for the api source -- undefined for the other
-    // three, which have no config toggle or server-level precondition.
-    enabled: nodeValue(raw.enabled),
+    // Only ever present for a "courseapi"-type source -- undefined for a
+    // device source, which has no server-level precondition of its own.
     serverApiOnlyOk: nodeValue(raw.serverApiOnlyOk)
   }
 }
@@ -187,9 +217,21 @@ function render () {
     els.authBanner.classList.toggle('hidden', !state.authRequired)
   }
   renderActiveBanner()
-  for (const id of SOURCE_ORDER) {
+  if (state.sourceIds.length === 0) {
+    // Still waiting on the first successful poll (buildCards() hasn't run
+    // yet) -- keep the placeholder current instead of leaving whatever
+    // text it last had, e.g. so a startup wait turns into a clear "offline"
+    // message if the connection actually drops.
+    renderCardsPlaceholder(state.lastFetchOk ? 'Warte auf Signal K …' : 'Keine Verbindung zu Signal K …')
+    return
+  }
+  for (const id of state.sourceIds) {
     renderCard(id)
   }
+}
+
+function renderCardsPlaceholder (message) {
+  els.cards.innerHTML = `<p class="cards-placeholder">${escapeHtml(message)}</p>`
 }
 
 function renderStatus () {
@@ -203,7 +245,7 @@ function renderStatus () {
 
 function renderActiveBanner () {
   const active = state.active
-  els.activeSourceValue.textContent = active ? (SOURCE_LABELS[active] || active) : '– keine –'
+  els.activeSourceValue.textContent = active ? (state.labels[active] || active) : '– keine –'
   const src = active && state.sources[active]
   if (!active) {
     els.activeSourceSub.textContent = 'Keine Quelle ausgewählt'
@@ -216,23 +258,19 @@ function renderActiveBanner () {
 
 function renderCard (id) {
   const card = document.getElementById(`card-${id}`)
+  if (!card) return // stale id from a source list change -- the next poll's buildCards() already fixes this up
   const src = state.sources[id] || { available: false }
   const isActive = state.active === id
 
   card.classList.toggle('is-active', isActive)
   document.getElementById(`tag-${id}`).classList.toggle('hidden', !isActive)
 
-  if (id === API_SOURCE_ID) {
-    const warnEl = document.getElementById(`warn-${id}`)
-    if (src.enabled === false) {
-      warnEl.textContent = 'Deaktiviert -- enableManualApiSource ist in der Plugin-Konfiguration aus.'
-      warnEl.classList.remove('hidden')
-    } else if (src.enabled === true && src.serverApiOnlyOk === false) {
-      warnEl.textContent = '⚠ Voraussetzung fehlt: "courseApi": { "apiOnly": true } ist nicht in der Signal-K-settings.json gesetzt.'
-      warnEl.classList.remove('hidden')
-    } else {
-      warnEl.classList.add('hidden')
-    }
+  const warnEl = document.getElementById(`warn-${id}`)
+  if (src.serverApiOnlyOk === false) {
+    warnEl.textContent = '⚠ Voraussetzung fehlt: "courseApi": { "apiOnly": true } ist nicht in der Signal-K-settings.json gesetzt.'
+    warnEl.classList.remove('hidden')
+  } else {
+    warnEl.classList.add('hidden')
   }
 
   const availEl = document.getElementById(`avail-${id}`)
@@ -249,7 +287,7 @@ function renderCard (id) {
 
   const wpEl = document.getElementById(`wp-${id}`)
   if (src.nextPointName || src.routeName) {
-    wpEl.textContent = `${src.routeName || SOURCE_LABELS[id]} → ${src.nextPointName || '?'}`
+    wpEl.textContent = `${src.routeName || state.labels[id] || id} → ${src.nextPointName || '?'}`
     wpEl.classList.remove('muted')
   } else {
     wpEl.textContent = 'keine Routendaten'
@@ -262,7 +300,7 @@ function renderCard (id) {
   document.getElementById(`age-${id}`).textContent = formatAge(src.ageSeconds)
 
   const btn = document.getElementById(`select-${id}`)
-  btn.disabled = state.authRequired || src.enabled === false
+  btn.disabled = state.authRequired
   btn.textContent = isActive ? 'Aktiv' : 'Auswählen'
   btn.classList.toggle('is-active', isActive)
 }
@@ -271,7 +309,7 @@ function openConfirm (id) {
   if (state.authRequired) return
   state.pending = { id }
   const src = state.sources[id] || {}
-  els.confirmName.textContent = SOURCE_LABELS[id]
+  els.confirmName.textContent = state.labels[id] || id
   els.confirmDetail.textContent = src.available
     ? `${src.nextPointName || '?'} · ${formatDistance(src.distance)} · ${formatBearing(src.bearingTrue)} · XTE ${formatXte(src.crossTrackError)}`
     : 'Keine aktuellen Daten von dieser Quelle – wird trotzdem als Kursquelle hinterlegt.'
