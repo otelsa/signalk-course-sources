@@ -113,6 +113,14 @@ body {
   line-height: 1.4;
 }
 
+.auth-login-link {
+  display: inline-block;
+  margin-left: 8px;
+  color: var(--danger);
+  font-weight: 700;
+  text-decoration: underline;
+}
+
 .hidden { display: none !important; }
 
 .active-banner {
